@@ -18,7 +18,7 @@ Open a **new** terminal after installing these, so PATH is fresh.
 ## 2. Get the code and the models
 
 ```bat
-git clone https://github.com/<owner>/Nova.git C:\Nova
+git clone https://github.com/Neyvoris/Nova.git C:\Nova
 ```
 
 Copy or download your model files into one folder, for example `D:\Models`. The layout is in the

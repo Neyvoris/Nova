@@ -61,8 +61,8 @@ can also set any path by hand in `nova.config.json`.
 ## Install
 
 ```bat
-git clone https://github.com/<owner>/nova.git
-cd nova
+git clone https://github.com/Neyvoris/Nova.git
+cd Nova
 Install-Nova.cmd
 ```
 
