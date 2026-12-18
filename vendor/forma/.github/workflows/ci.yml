@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-tests:
+    name: Rust tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Clippy lints
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Run Rust workspace test suite
+        run: >
+          cargo test --locked --release
+          -p forma-core -p forma-lang -p forma-cli -p forma-mcp -p forma-server -p forma-print
+          -- --skip test_10000_fuzzed_modeling_operations_zero_crashes_zero_nans
+
+  wasm-npm-smoke:
+    name: WASM & npm smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Binaryen (wasm-opt)
+        run: sudo apt-get update && sudo apt-get install -y binaryen
+      - name: Build WASM and run npm smoke tests
+        run: npm run build:wasm && npm test
+
+  local-path-guard:
+    name: Local path guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tracked files for hardcoded local paths
+        run: python3 scripts/check_local_paths.py

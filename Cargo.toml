@@ -1,0 +1,16 @@
+[package]
+name = "nova-engine"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+cuda = []
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+forma-core = { version = "=0.4.5", path = "vendor/forma/crates/forma-core" }

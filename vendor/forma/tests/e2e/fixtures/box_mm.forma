@@ -1,0 +1,2 @@
+part = box(40, 30, 20, z0=0)
+  | mat("pla_grey", color=(0.7, 0.7, 0.7))

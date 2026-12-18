@@ -1,0 +1,290 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forma-print.local/schemas/manufacturers.schema.json",
+  "title": "Forma-Print 3D Printer Manufacturer & Hardware Ecosystem Record",
+  "description": "Schema for manufacturer manuals, direct local/cloud communication protocols, monitoring/sensors, and troubleshooting/fault records in research/corpus/manufacturers.jsonl.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "manufacturer",
+    "technologies",
+    "segment",
+    "representative_models",
+    "direct_communication",
+    "monitoring_and_sensors",
+    "troubleshooting_and_faults",
+    "source_urls",
+    "source_verified",
+    "availability_notes",
+    "relevance_to_forma_print"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]*$",
+      "minLength": 3,
+      "description": "Unique kebab-case or snake_case identifier for the manufacturer or ecosystem."
+    },
+    "manufacturer": {
+      "type": "string",
+      "minLength": 2,
+      "description": "Display name of the manufacturer or hardware/firmware ecosystem."
+    },
+    "technologies": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "FDM",
+          "MSLA",
+          "SLA",
+          "SLS",
+          "CFF",
+          "MJF",
+          "PolyJet",
+          "FGF",
+          "UV_Inkjet"
+        ]
+      },
+      "description": "Additive manufacturing technologies supported by this manufacturer or ecosystem."
+    },
+    "segment": {
+      "type": "string",
+      "enum": [
+        "consumer",
+        "prosumer",
+        "industrial",
+        "ecosystem"
+      ],
+      "description": "Market/deployment segment classification."
+    },
+    "representative_models": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 2
+      },
+      "description": "Representative printer models, controller boards, or platform families."
+    },
+    "direct_communication": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "local_protocols",
+        "cloud_protocols",
+        "ports",
+        "auth_and_modes",
+        "upload_print_control_endpoints",
+        "offline_capable",
+        "offline_mode_notes",
+        "status"
+      ],
+      "properties": {
+        "local_protocols": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 2
+          },
+          "description": "Verified local LAN/USB/bus protocols or explicit unavailable markers."
+        },
+        "cloud_protocols": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 2
+          },
+          "description": "Verified cloud protocols/services or explicit none_native / unavailable markers."
+        },
+        "ports": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 2
+          },
+          "description": "Annotated network ports, serial baud rates, or bus identifiers."
+        },
+        "auth_and_modes": {
+          "type": "string",
+          "minLength": 5,
+          "description": "Authentication mechanisms, LAN/Developer modes, and firmware gating details."
+        },
+        "upload_print_control_endpoints": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 2
+          },
+          "description": "Verified API endpoints, MQTT topics, G/M-code commands, or explicit not_publicly_documented / unavailable markers."
+        },
+        "offline_capable": {
+          "type": "boolean",
+          "description": "Whether the hardware supports printing without public internet connectivity."
+        },
+        "offline_mode_notes": {
+          "type": "string",
+          "minLength": 5,
+          "description": "Details on USB/SD offline printing and air-gapped LAN mode behavior."
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "open_official",
+            "gated_local_or_community_re",
+            "cloud_first_limited_local",
+            "closed_or_usb_only"
+          ],
+          "description": "Openness classification for third-party software integration."
+        }
+      }
+    },
+    "monitoring_and_sensors": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "thermal_sensors",
+        "cameras",
+        "lidar_and_ai_inspection",
+        "filament_and_spool_systems",
+        "accelerometers_input_shaper",
+        "bed_probes",
+        "status_error_feeds"
+      ],
+      "properties": {
+        "thermal_sensors": {
+          "type": "string",
+          "minLength": 3,
+          "description": "Hotend, bed, chamber, UV LED, or MCU thermal sensing capabilities."
+        },
+        "cameras": {
+          "type": "string",
+          "minLength": 3,
+          "description": "Built-in or supported camera hardware, stream protocols, and constraints."
+        },
+        "lidar_and_ai_inspection": {
+          "type": "string",
+          "minLength": 3,
+          "description": "LiDAR, laser micrometer, or AI vision inspection capabilities, or explicit unavailable marker."
+        },
+        "filament_and_spool_systems": {
+          "type": "string",
+          "minLength": 3,
+          "description": "Filament runout/jam sensors, RFID/NFC spool systems, AMS/CFS/MMU, or resin/powder tracking."
+        },
+        "accelerometers_input_shaper": {
+          "type": "string",
+          "minLength": 3,
+          "description": "Accelerometer hardware and input shaper resonance compensation support, or explicit unavailable marker."
+        },
+        "bed_probes": {
+          "type": "string",
+          "minLength": 3,
+          "description": "Bed leveling, loadcell, eddy current, inductive, optical, or mechanical probe mechanisms."
+        },
+        "status_error_feeds": {
+          "type": "string",
+          "minLength": 3,
+          "description": "Real-time status/error telemetry channels and protocols."
+        }
+      }
+    },
+    "troubleshooting_and_faults": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fault_code_taxonomy",
+        "example_fault_codes",
+        "diagnostic_logs",
+        "official_kb_urls"
+      ],
+      "properties": {
+        "fault_code_taxonomy": {
+          "type": "string",
+          "minLength": 5,
+          "description": "Structure and prefixes of vendor/firmware fault codes and error messages."
+        },
+        "example_fault_codes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "code",
+              "description",
+              "kb_url"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Verified fault code or canonical firmware error string."
+              },
+              "description": {
+                "type": "string",
+                "minLength": 5,
+                "description": "Verified fault cause/symptom description."
+              },
+              "kb_url": {
+                "type": "string",
+                "format": "uri",
+                "pattern": "^https?://[^\\s]+$",
+                "description": "Primary KB or firmware documentation URL for the fault."
+              }
+            }
+          }
+        },
+        "diagnostic_logs": {
+          "type": "string",
+          "minLength": 5,
+          "description": "Log file formats, paths, serial dump mechanisms, and export procedures."
+        },
+        "official_kb_urls": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https?://[^\\s]+$"
+          },
+          "description": "Non-empty list of verified official knowledge base / specification URLs."
+        }
+      }
+    },
+    "source_urls": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "format": "uri",
+        "pattern": "^https?://[^\\s]+$"
+      },
+      "description": "Primary source documentation and repository URLs supporting all claims."
+    },
+    "source_verified": {
+      "type": "boolean",
+      "description": "Whether claims and primary URLs were verified against primary documentation."
+    },
+    "availability_notes": {
+      "type": "string",
+      "minLength": 10,
+      "description": "Explicit notes on open specs, community reverse engineering, gated SDKs, and unavailable/undocumented items."
+    },
+    "relevance_to_forma_print": {
+      "type": "string",
+      "minLength": 10,
+      "description": "Engineering mapping to forma-print profiles, DFM checks, 3MF/STEP export, LAN dispatch, or RAG troubleshooting."
+    }
+  }
+}

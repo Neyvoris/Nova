@@ -1,0 +1,237 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forma-print.local/schemas/rag_chunks.schema.json",
+  "title": "Forma-Print RAG Knowledge Base Chunk",
+  "description": "Schema for normalized, deterministic RAG chunks generated from research/corpus/*.jsonl and research/reports/nurb_inspection.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "chunk_id",
+    "domain",
+    "entity_id",
+    "title",
+    "section",
+    "text",
+    "metadata",
+    "source_url",
+    "token_count",
+    "embedding_ready_text"
+  ],
+  "properties": {
+    "chunk_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_:-]*$",
+      "minLength": 3,
+      "description": "Deterministic unique chunk identifier (e.g., mf:bambu_lab:fault:0)."
+    },
+    "domain": {
+      "type": "string",
+      "enum": [
+        "software",
+        "manufacturer",
+        "paper",
+        "report"
+      ],
+      "description": "Source corpus or report domain."
+    },
+    "entity_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]*$",
+      "minLength": 2,
+      "description": "Canonical parent record identifier or report identifier."
+    },
+    "title": {
+      "type": "string",
+      "minLength": 2,
+      "pattern": "\\S",
+      "description": "Human-readable entity or document title."
+    },
+    "section": {
+      "type": "string",
+      "minLength": 2,
+      "pattern": "\\S",
+      "description": "Aspect, fault code, or markdown subsection heading."
+    },
+    "text": {
+      "type": "string",
+      "minLength": 20,
+      "pattern": "\\S",
+      "description": "Normalized chunk body text."
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tech",
+        "manufacturer",
+        "protocol",
+        "category",
+        "fault_code_prefix",
+        "tags"
+      ],
+      "properties": {
+        "tech": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 2,
+            "pattern": "\\S"
+          },
+          "description": "Normalized lowercase printing technologies (e.g., fdm, msla, sla, sls), or [] if tech-agnostic."
+        },
+        "manufacturer": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 2,
+          "pattern": "\\S",
+          "description": "Lowercase manufacturer id for manufacturer chunks, otherwise null."
+        },
+        "protocol": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 2,
+            "pattern": "\\S"
+          },
+          "description": "Normalized lowercase communication/control protocols, or [] if none."
+        },
+        "category": {
+          "type": "string",
+          "minLength": 2,
+          "pattern": "\\S",
+          "description": "Domain-specific category or segment."
+        },
+        "fault_code_prefix": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "description": "Extracted fault code prefixes and exact fault codes, or [] for non-fault chunks."
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "description": "Deduplicated sorted lowercase metadata tags."
+        },
+        "source_urls": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https?://[^\\s]+$"
+          },
+          "description": "Supporting primary-source URLs."
+        },
+        "source_file": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Relative repository path of the source file."
+        },
+        "segment": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 2,
+          "description": "Manufacturer market segment when applicable."
+        },
+        "status": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 2,
+          "description": "Manufacturer direct-communication openness status when applicable."
+        },
+        "offline_capable": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Whether offline/LAN printing is supported when applicable."
+        },
+        "license": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "description": "Software/report license string when applicable."
+        },
+        "year": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1990,
+          "maximum": 2030,
+          "description": "Publication year for academic papers."
+        },
+        "doi_or_arxiv_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 3,
+          "description": "DOI or arXiv identifier for academic papers."
+        },
+        "fault_codes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "description": "Exact fault code strings associated with this chunk."
+        }
+      }
+    },
+    "source_url": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https?://[^\\s]+$",
+      "description": "Primary verifiable HTTP/HTTPS source URL for this chunk."
+    },
+    "token_count": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Deterministic lexical token count of text."
+    },
+    "embedding_ready_text": {
+      "type": "string",
+      "minLength": 20,
+      "pattern": "\\S",
+      "description": "Context-prefixed text suitable for lexical or dense vector embedding."
+    },
+    "embedding_dim": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1,
+      "description": "Optional dense vector dimension (null in stdlib lexical+TF-IDF build)."
+    },
+    "embedding_model": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "description": "Optional dense embedding model identifier (null in stdlib lexical+TF-IDF build)."
+    },
+    "content_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 hex digest of canonical chunk payload."
+    }
+  }
+}

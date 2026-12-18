@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>Forma v0.4.5 — Pure-Rust 3D Polyhedral Engine Built for AI Agents</title>
+<style>
+  :root { --bg:#0b1020; --panel:#131b30; --border:#24324d; --text:#f1f5f9; --muted:#94a3b8; --cyan:#38bdf8; --mint:#34d399; --gold:#fbbf24; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Inter",sans-serif; background:var(--bg); color:var(--text); line-height:1.5; }
+  header { max-width:1200px; margin:0 auto; padding:48px 24px 24px; }
+  h1 { font-size:44px; margin:0 0 10px; letter-spacing:-0.02em; }
+  h1 span { color:var(--cyan); }
+  .sub { font-size:18px; color:var(--muted); max-width:780px; }
+  .pills { display:flex; flex-wrap:wrap; gap:10px; margin-top:20px; }
+  .pill { background:var(--panel); border:1px solid var(--border); padding:8px 14px; border-radius:999px; font-size:13px; font-weight:600; color:var(--mint); }
+  main { max-width:1200px; margin:0 auto; padding:16px 24px 64px; }
+  h2 { font-size:24px; margin:40px 0 16px; border-bottom:1px solid var(--border); padding-bottom:8px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(340px, 1fr)); gap:20px; }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:14px; overflow:hidden; }
+  .card img { width:100%; display:block; background:#f8fafc; }
+  .card .meta { padding:14px 16px; }
+  .card h3 { margin:0 0 6px; font-size:16px; color:var(--text); }
+  .card pre { margin:8px 0 0; padding:10px; background:#090e1a; border-radius:8px; font-size:11.5px; color:#cbd5e1; overflow-x:auto; }
+  .charts { display:grid; grid-template-columns:1fr; gap:24px; }
+  .charts img { width:100%; border-radius:14px; border:1px solid var(--border); }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>FORMA</span> v0.4.5 — Watertight 3D Built for AI</h1>
+  <div class="sub">A ~1.7 MB native (~0.8 MB WASM) pure-Rust polyhedral modeling engine, Unix CLI, 723-token MCP server, GBNF grammar, and zero-GPU studio renderer — ~77×–89× faster and ~530× smaller than headless Blender.</div>
+  <div class="pills">
+    <div class="pill">~1.7 MB Native · ~0.8 MB WASM</div>
+    <div class="pill">16.9 ms Cold-Start GLB</div>
+    <div class="pill">5.4 ms 5-Hole Batch Flange</div>
+    <div class="pill">12/12 Models Beat bpy</div>
+    <div class="pill">723-Token MCP Schema</div>
+    <div class="pill">GLB · STEP · 3MF · STL · OBJ · BLEND · SVG · PNG</div>
+  </div>
+</header>
+<main>
+  <h2>Pure-Rust Headless Studio Renders (Zero GPU, Zero Blender)</h2>
+  <div class="grid">
+    <div class="card"><img src="../assets/launch/01_steel_flange.png" alt="Steel Flange"/><div class="meta"><h3>5-Hole Brushed Steel Flange (5.4 ms Batch CSG)</h3><pre>flange = box(4,2,0.4) | cut(cyl(0.5,1))
+  | cut(cyl(0.25,1), at=[(-1.4,-0.5,0),...])</pre></div></div>
+    <div class="card"><img src="../assets/launch/02_titanium_bolt.png" alt="Titanium Bolt"/><div class="meta"><h3>Titanium Helical Hex Bolt (9.8 ms + .3mf)</h3><pre>bolt = cyl(0.75,0.35,segs=6,z0=0) | bevel(top_rim,0.06)
+  | add(thread(0.38,0.48,0.22,6) | move(0,0,0.30))</pre></div></div>
+    <div class="card"><img src="../assets/launch/03_copper_loft_duct.png" alt="Copper Loft Duct"/><div class="meta"><h3>Hollow Copper Square-to-Octagon Duct (1.8 ms)</h3><pre>duct = loft([(0, square), (1.8, octagon)], segs=32)
+  | shell(0.12)</pre></div></div>
+    <div class="card"><img src="../assets/launch/04_terracotta_mug.png" alt="Terracotta Mug"/><div class="meta"><h3>Terracotta Mug (Hollow Cup + Arc Handle)</h3><pre>mug = cyl(0.6,1.4,z0=0) | add(arc_tube(...))
+  | cut(cyl(0.48,1.4,z0=0.14))</pre></div></div>
+    <div class="card"><img src="../assets/launch/05_forma_plaque.png" alt="Forma Plaque"/><div class="meta"><h3>Multi-Material Embossed Plaque (text3d + bevel)</h3><pre>plaque = box(3.6,1.2,0.25,z0=0) | bevel(vertical,0.14,3)
+  | add(text3d("FORMA", size=0.58, depth=0.12))</pre></div></div>
+    <div class="card"><img src="../assets/launch/06_beveled_enclosure.png" alt="Beveled Enclosure"/><div class="meta"><h3>Anodized Teal Beveled Enclosure (0.4 ms)</h3><pre>enc = box(2.4,1.6,1.0,z0=0) | bevel(vertical,0.15,3)
+  | shell(0.15, open_top=true)</pre></div></div>
+  </div>
+  <h2>Empirical Benchmarks &amp; Autoresearch Progression</h2>
+  <div class="charts">
+    <img src="../assets/launch/chart_blender_vs_forma_card.png" alt="Summary Card"/>
+    <img src="../assets/launch/chart_hillclimb_speedup.png" alt="Hill-Climb Speedup"/>
+    <img src="../assets/launch/chart_12model_pareto.png" alt="12-Model Pareto"/>
+  </div>
+</main>
+</body>
+</html>

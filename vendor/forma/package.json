@@ -1,0 +1,89 @@
+{
+  "name": "forma-3d",
+  "version": "0.4.5",
+  "description": "Lightweight pure-Rust headless 3D polyhedral modeling engine built for AI agents — CLI, ~0.8 MB WASM library, and MCP server.",
+  "license": "GPL-3.0-or-later",
+  "author": "wrong-nebula",
+  "type": "module",
+  "main": "./lib/index.mjs",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "workerd": "./lib/workerd.mjs",
+      "edge-light": "./lib/edge.mjs",
+      "fastly": "./lib/edge.mjs",
+      "browser": "./lib/edge.mjs",
+      "node": "./lib/index.mjs",
+      "default": "./lib/index.mjs"
+    },
+    "./edge": {
+      "types": "./lib/index.d.ts",
+      "import": "./lib/edge.mjs"
+    },
+    "./workerd": {
+      "types": "./lib/index.d.ts",
+      "import": "./lib/workerd.mjs"
+    },
+    "./forma.wasm": {
+      "types": "./lib/wasm.d.ts",
+      "default": "./wasm/forma.wasm"
+    },
+    "./wasm": {
+      "types": "./lib/wasm.d.ts",
+      "default": "./wasm/forma.wasm"
+    },
+    "./wasm/forma.wasm": "./wasm/forma.wasm"
+  },
+  "bin": {
+    "forma": "bin/forma.mjs",
+    "forma-3d": "bin/forma.mjs",
+    "forma-mcp": "bin/forma-mcp.mjs",
+    "forma-3d-mcp": "bin/forma-mcp.mjs"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "docs/",
+    "wasm/forma.wasm",
+    "grammar/forma_pipe.gbnf",
+    "SKILL.md",
+    "AGENTS.md",
+    "llms.txt",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build:wasm": "RUSTFLAGS=\"--remap-path-prefix=$HOME=/home\" cargo build --locked --profile wasm-release --target wasm32-unknown-unknown -p forma-wasm && mkdir -p wasm && cp target/wasm32-unknown-unknown/wasm-release/forma_wasm.wasm wasm/forma.wasm && (command -v wasm-opt >/dev/null 2>&1 && wasm-opt -Oz --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int wasm/forma.wasm -o wasm/forma.wasm || true)",
+    "test": "node tests/npm_smoke.mjs"
+  },
+  "keywords": [
+    "3d",
+    "cad",
+    "brep",
+    "csg",
+    "blender",
+    "mcp",
+    "ai-agents",
+    "llm",
+    "glb",
+    "step",
+    "3mf",
+    "stl",
+    "wasm",
+    "rust",
+    "forma"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wrong-nebula/forma.git"
+  },
+  "homepage": "https://github.com/wrong-nebula/forma#readme",
+  "bugs": {
+    "url": "https://github.com/wrong-nebula/forma/issues"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {}
+}

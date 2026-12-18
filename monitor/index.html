@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nova engine monitor</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #0d0d0f; --surface-1: #17171a; --surface-2: #212126; --border: #2c2c32;
+  --text-primary: #efefef; --text-secondary: #9c9c9c; --grid: #26262b;
+  --series-1: #338ced; --series-2: #e76624; --series-3: #00a888;
+  --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #f2f3f5; --surface-1: #ffffff; --surface-2: #f5f6f8; --border: #e2e3e7;
+    --text-primary: #191919; --text-secondary: #666666; --grid: #ececef;
+    --series-1: #257de0; --series-2: #f47230; --series-3: #00b894;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text-primary);
+  font: 14px/1.45 "Segoe UI", system-ui, sans-serif; overflow-x: hidden; }
+body::before { content: ""; position: fixed; inset: -20%; z-index: -1; pointer-events: none;
+  background: radial-gradient(40% 35% at 15% 10%, color-mix(in srgb, var(--series-1) 14%, transparent), transparent 70%),
+              radial-gradient(35% 30% at 85% 20%, color-mix(in srgb, var(--series-3) 10%, transparent), transparent 70%);
+  animation: drift 24s ease-in-out infinite alternate; }
+@keyframes drift { to { transform: translate(3%, 4%) scale(1.05); } }
+main { max-width: 1400px; margin: 0 auto; padding: 20px 24px 40px; }
+header { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 18px; }
+h1 { font-size: 21px; margin: 0; font-weight: 650; letter-spacing: -.01em; }
+.sub { color: var(--text-secondary); font-size: 13px; }
+.spacer { flex: 1; }
+.pill { display: inline-flex; align-items: center; gap: 8px; padding: 5px 12px; border-radius: 999px;
+  background: var(--surface-1); border: 1px solid var(--border); font-size: 13px; }
+button.pill { color: inherit; font: inherit; font-size: 13px; cursor: pointer; margin-bottom: 12px; }
+button.pill[aria-pressed="true"] { border-color: var(--series-1); }
+.live-dot { position: relative; width: 9px; height: 9px; border-radius: 50%; background: var(--text-secondary); }
+.live-dot.on { background: var(--good); }
+.live-dot.on::after { content: ""; position: absolute; inset: -5px; border-radius: 50%; border: 2px solid var(--good);
+  animation: ping 1.6s cubic-bezier(0, 0, .2, 1) infinite; }
+@keyframes ping { from { transform: scale(.4); opacity: .9; } to { transform: scale(1.4); opacity: 0; } }
+.tick { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--text-secondary); transition: background .4s; }
+.tick.on { background: var(--good); animation: breathe 2.4s ease-in-out infinite; }
+@keyframes breathe { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--good) 55%, transparent); } 50% { box-shadow: 0 0 0 5px transparent; } }
+@keyframes beat { 0% { opacity: 1; transform: scale(1.6); } 100% { opacity: .25; transform: scale(1); } }
+
+.card, .tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px;
+  animation: rise .5s cubic-bezier(.2, .8, .2, 1) both; }
+@keyframes rise { from { opacity: 0; transform: translateY(10px); } }
+.progress-card { padding: 12px 16px; margin-bottom: 16px; }
+.progress { height: 8px; background: var(--surface-2); border-radius: 4px; overflow: hidden; margin-top: 8px; }
+.progress > div { height: 100%; border-radius: 4px; transition: width .8s cubic-bezier(.2, .8, .2, 1);
+  background: linear-gradient(90deg, var(--series-1) 0%, color-mix(in srgb, var(--series-1) 55%, white) 50%, var(--series-1) 100%);
+  background-size: 200% 100%; animation: shimmer 1.6s linear infinite; }
+@keyframes shimmer { from { background-position: 200% 0; } to { background-position: 0 0; } }
+
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(200px, 100%), 1fr)); gap: 12px; margin-bottom: 16px; }
+.tile { padding: 14px 16px; display: flex; gap: 10px; align-items: center; position: relative; overflow: hidden;
+  transition: border-color .4s, box-shadow .4s, transform .2s; }
+.tile:hover { transform: translateY(-2px); }
+.tile .body { flex: 1; min-width: 0; }
+.tile .label { color: var(--text-secondary); font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em; }
+.tile .value { font-size: 28px; font-weight: 650; margin-top: 3px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tile .value small { font-size: 14px; font-weight: 400; color: var(--text-secondary); margin-left: 3px; }
+.tile .note { color: var(--text-secondary); font-size: 12px; margin-top: 2px; min-height: 18px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile.up { border-color: color-mix(in srgb, var(--good) 60%, var(--border)); box-shadow: 0 0 18px -6px var(--good); }
+.tile.down { border-color: color-mix(in srgb, var(--series-2) 60%, var(--border)); box-shadow: 0 0 18px -6px var(--series-2); }
+.trend { font-size: 12px; margin-left: 6px; font-weight: 600; opacity: 0; transition: opacity .3s; }
+.tile.up .trend, .tile.down .trend { opacity: 1; }
+.gauge { width: 54px; height: 54px; flex: none; }
+.gauge circle { fill: none; stroke-width: 6; }
+.gauge .bg { stroke: var(--surface-2); }
+.gauge .fg { stroke-linecap: round; transition: stroke-dashoffset .9s cubic-bezier(.2, .8, .2, 1), stroke .5s;
+  transform: rotate(-90deg); transform-origin: 50% 50%; }
+.status { display: inline-flex; align-items: center; gap: 4px; }
+.status i { font-style: normal; font-weight: 700; }
+
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 12px; margin-bottom: 16px; }
+.card { padding: 14px 16px 10px; position: relative; }
+.card h2 { font-size: 14px; font-weight: 600; margin: 0; display: flex; align-items: baseline; gap: 8px; }
+.card h2 .now { margin-left: auto; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.card .desc { color: var(--text-secondary); font-size: 12px; margin: 2px 0 8px; }
+.chart { position: relative; height: 190px; }
+.chart svg { display: block; overflow: visible; }
+.chart path.line.draw { animation: draw 1.4s cubic-bezier(.4, 0, .2, 1) both; }
+.chart path.area.draw { animation: fade 1.4s ease both; }
+@keyframes draw { from { stroke-dashoffset: var(--len); } to { stroke-dashoffset: 0; } }
+@keyframes fade { from { opacity: 0; } }
+.chart .pulse { animation: pulse 1.6s ease-out infinite; transform-box: fill-box; transform-origin: center; }
+@keyframes pulse { from { transform: scale(1); opacity: .7; } to { transform: scale(3.2); opacity: 0; } }
+.empty { color: var(--text-secondary); font-size: 13px; display: flex; align-items: center; justify-content: center; height: 100%; }
+.tip { position: absolute; pointer-events: none; background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 9px; font-size: 12px; white-space: nowrap; display: none; z-index: 5;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, .3); }
+.axis text { fill: var(--text-secondary); font-size: 11px; }
+.gridline { stroke: var(--grid); stroke-width: 1; }
+
+table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+th { text-align: left; color: var(--text-secondary); font-weight: 500; font-size: 12px; border-bottom: 1px solid var(--border); padding: 6px 8px; }
+td { padding: 6px 8px; border-bottom: 1px solid var(--grid); transition: background .2s; }
+td.num, th.num { text-align: right; }
+tbody tr { cursor: pointer; }
+tbody tr:hover td { background: var(--surface-2); }
+tr.sel td { background: color-mix(in srgb, var(--series-1) 12%, transparent); }
+.badge { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
+.badge.run::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--good); animation: blink 1s ease-in-out infinite; }
+@keyframes blink { 50% { opacity: .2; } }
+
+.bars .row { display: grid; grid-template-columns: 120px 1fr 64px; align-items: center; gap: 8px; height: 24px; }
+.bars .name { color: var(--text-secondary); font-size: 12px; text-align: right; }
+.bars .track { height: 12px; }
+.bars .bar { height: 12px; width: 0; border-radius: 0 4px 4px 0; transition: width 1s cubic-bezier(.2, .8, .2, 1);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--series-1) 60%, transparent), var(--series-1)); }
+.bars .val { font-size: 12px; font-variant-numeric: tabular-nums; }
+.wide { grid-column: 1 / -1; overflow-x: auto; }
+.card { min-width: 0; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Nova engine monitor</h1>
+      <div class="sub">Qwen4-35B-A3B Q8_0 · RTX 4060 8 GB · 32 GB RAM · G: ADATA LEGEND 960</div>
+    </div>
+    <div class="spacer"></div>
+    <span class="pill"><span class="live-dot" id="state-dot"></span><span id="state">Connecting…</span></span>
+    <span class="pill"><span class="tick" id="tick"></span><span id="updated">waiting</span></span>
+    <a class="pill" href="http://127.0.0.1:18800/" target="_blank" rel="noopener" style="color:inherit;text-decoration:none" title="Image and video jobs (multimodal controller)">Media dashboard ↗</a>
+  </header>
+  <button type="button" class="pill" id="chat-mode" aria-pressed="true">Live chat</button>
+  <div id="run-progress"></div>
+  <section class="tiles" id="tiles"></section>
+
+  <section class="grid">
+    <div class="card"><h2>G: SSD temperature <span class="now" id="n-ssd"></span></h2><div class="desc" id="d-ssd">°C, live from the admin logger · throttling starts around 70 °C</div><div class="chart" id="c-ssd"></div></div>
+    <div class="card"><h2>Engine read I/O <span class="now" id="n-read"></span></h2><div class="desc">Process read counters in MB/s, last 10 minutes</div><div class="chart" id="c-read"></div></div>
+    <div class="card"><h2>GPU utilization <span class="now" id="n-gpu"></span></h2><div class="desc">% busy, RTX 4060, last 10 minutes</div><div class="chart" id="c-gpu"></div></div>
+    <div class="card"><h2>VRAM used <span class="now" id="n-vram"></span></h2><div class="desc">GB of 8 GB, last 10 minutes</div><div class="chart" id="c-vram"></div></div>
+    <div class="card"><h2>Prefill progress</h2><div class="desc" id="d-prefill">Prompt tokens processed over time</div><div class="chart" id="c-prefill"></div></div>
+    <div class="card"><h2>Decode speed per token</h2><div class="desc" id="d-decode">tok/s for each generated token</div><div class="chart" id="c-decode"></div></div>
+  </section>
+
+  <section class="grid">
+    <div class="card"><h2>Where each decoded token's time goes</h2><div class="desc" id="d-profile">ms per token, selected run</div><div class="bars" id="profile"></div></div>
+    <div class="card"><h2>Disks</h2><div class="desc" id="d-disks">Latest reading</div><table id="disks"></table></div>
+    <div class="card wide"><h2>First-token latency</h2><div class="desc" id="d-lat">Latency round · where the time to the first visible word went, measured from the moment the request arrived</div><div class="bars" id="lat"></div><div class="desc" id="d-lat-state" style="margin-top:10px"></div></div>
+    <div class="card wide"><h2>Request history</h2><div class="desc" id="d-hist">Round 10 · per-request numbers from chat\logs\request_metrics.jsonl (no prompt or output text)</div><table id="hist"></table></div>
+    <div class="card wide"><h2>Benchmark runs</h2><div class="desc">Newest first · click a run to show it in the charts and tiles</div><table id="runs"></table></div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const fmt = (v, d = 1) => v == null || isNaN(v) ? '—' : Number(v).toFixed(d);
+const clock = t => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const fullClock = t => new Date(t * 1000).toLocaleTimeString();
+const dur = s => s == null ? '—' : s < 90 ? `${s.toFixed(1)} s` : `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
+const WINDOW_S = 600;
+let selected = null, lastState = null, lastOk = 0, chatPinned = false;
+
+// ---------- animated stat tiles
+const TILES = [
+  { key: 'decode', label: 'Decode speed', unit: 'tok/s', dec: 1, upIsGood: true },
+  { key: 'prefill', label: 'Prefill speed', unit: 'tok/s', dec: 1, upIsGood: true },
+  { key: 'ttft', label: 'Time to first token', unit: 's', dec: 2, upIsGood: false },
+  { key: 'ssd', label: 'G: SSD temp', unit: '°C', dec: 0, gauge: { max: 85 } },
+  { key: 'read', label: 'Engine reads', unit: 'MB/s', dec: 1 },
+  { key: 'gpu', label: 'GPU load', unit: '%', dec: 0, gauge: { max: 100 } },
+  { key: 'vram', label: 'VRAM', unit: 'GB', dec: 2, gauge: { max: 8 } },
+  { key: 'ram', label: 'RAM', unit: 'GB', dec: 1, gauge: { max: 32 } },
+  { key: 'eff', label: 'Effective speed', unit: 'tok/s', dec: 1, upIsGood: true },
+  { key: 'spec', label: 'Draft acceptance', unit: '%', dec: 0, gauge: { max: 100 } },
+  { key: 'experts', label: 'Experts from VRAM', unit: '%', dec: 0, gauge: { max: 100 } },
+];
+const shown = {};
+function buildTiles() {
+  $('tiles').innerHTML = TILES.map((t, i) => `<div class="tile" id="t-${t.key}" style="animation-delay:${i * 45}ms">
+    <div class="body"><div class="label">${t.label}</div>
+    <div class="value"><span class="num">—</span><small>${t.unit}</small><span class="trend"></span></div>
+    <div class="note"></div></div>
+    ${t.gauge ? `<svg class="gauge" viewBox="0 0 54 54"><circle class="bg" cx="27" cy="27" r="22"/>
+      <circle class="fg" cx="27" cy="27" r="22" stroke-dasharray="138.2" stroke-dashoffset="138.2"/></svg>` : ''}</div>`).join('');
+}
+function tween(el, from, to, dec) {
+  cancelAnimationFrame(el._raf);
+  const t0 = performance.now(), D = 180;  // a little longer than the 100 ms stream step: numbers glide continuously
+  const step = now => {
+    const k = Math.min(1, (now - t0) / D), e = 1 - Math.pow(1 - k, 3);
+    el.textContent = (from + (to - from) * e).toFixed(dec);
+    if (k < 1) el._raf = requestAnimationFrame(step);
+  };
+  el._raf = requestAnimationFrame(step);
+}
+function setTile(key, value, note, gaugeColor) {
+  const spec = TILES.find(t => t.key === key), tile = $('t-' + key), num = tile.querySelector('.num');
+  tile.querySelector('.note').innerHTML = note || '';
+  const prev = shown[key];
+  if (value == null || isNaN(value)) { num.textContent = '—'; shown[key] = null; }
+  else {
+    tween(num, prev ?? 0, value, spec.dec);
+    shown[key] = value;
+    const delta = prev == null ? 0 : value - prev, eps = Math.pow(10, -spec.dec);
+    // glow on a visible change, at most every 1.2 s per tile so 10 updates/s don't strobe
+    if (spec.upIsGood != null && Math.abs(delta) >= eps && prev != null && !(performance.now() - (tile._glow || 0) < 1200)) {
+      tile._glow = performance.now();
+      const better = spec.upIsGood == null ? delta > 0 : (delta > 0) === spec.upIsGood;
+      tile.classList.remove('up', 'down'); void tile.offsetWidth;
+      tile.classList.add(better ? 'up' : 'down');
+      const tr = tile.querySelector('.trend');
+      tr.textContent = delta > 0 ? '▲' : '▼';
+      tr.style.color = css(better ? '--good' : '--series-2');
+      clearTimeout(tile._t); tile._t = setTimeout(() => tile.classList.remove('up', 'down'), 900);
+    }
+  }
+  if (spec.gauge) {
+    const fg = tile.querySelector('.fg'), f = value == null ? 0 : Math.max(0, Math.min(1, value / spec.gauge.max));
+    fg.style.strokeDashoffset = 138.2 * (1 - f);
+    fg.style.stroke = css(gaugeColor || '--series-1');
+  }
+}
+
+// ---------- charts
+function niceMax(v) {
+  if (!(v > 0)) return 1;
+  const p = Math.pow(10, Math.floor(Math.log10(v))), n = v / p;
+  return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p;
+}
+let gradId = 0;
+function lineChart(el, pts, o) {
+  pts = pts.filter(p => p[1] != null && !isNaN(p[1]));
+  if (pts.length < 2) { el.innerHTML = `<div class="empty">${o.empty || 'No data yet'}</div>`; el._key = null; return; }
+  const W = el.clientWidth, H = el.clientHeight, m = { l: 44, r: 16, t: 10, b: 22 };
+  const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+  const x0 = o.xMin ?? Math.min(...xs), x1 = o.xMax ?? Math.max(...xs);
+  const yMax = o.yMax ?? niceMax(Math.max(...ys, o.threshold || 0) * 1.12), yMin = o.yMin ?? 0;
+  const X = x => m.l + (x - x0) / (x1 - x0 || 1) * (W - m.l - m.r);
+  const Y = y => H - m.b - (Math.min(y, yMax) - yMin) / (yMax - yMin || 1) * (H - m.t - m.b);
+  const color = css(o.color || '--series-1'), gid = el._gid || (el._gid = 'g' + (++gradId));
+  let g = '';
+  for (let i = 0; i <= 4; i++) {
+    const v = yMin + (yMax - yMin) * i / 4, y = Y(v);
+    g += `<line class="gridline" x1="${m.l}" x2="${W - m.r}" y1="${y}" y2="${y}"/><text x="${m.l - 6}" y="${y + 4}" text-anchor="end">${+v.toFixed(v < 10 ? 1 : 0)}</text>`;
+  }
+  for (let i = 0; i <= 3; i++) {
+    const v = x0 + (x1 - x0) * i / 3;
+    g += `<text x="${X(v)}" y="${H - 4}" text-anchor="${i == 0 ? 'start' : i == 3 ? 'end' : 'middle'}">${o.fmtX(v)}</text>`;
+  }
+  if (o.threshold != null && o.threshold < yMax) {
+    const y = Y(o.threshold);
+    g += `<line x1="${m.l}" x2="${W - m.r}" y1="${y}" y2="${y}" stroke="${css('--critical')}" stroke-dasharray="4 4" stroke-width="1.5"/><text x="${W - m.r}" y="${y - 5}" text-anchor="end" style="fill:${css('--critical')}">${o.thresholdLabel}</text>`;
+  }
+  const line = pts.map((p, i) => `${i ? 'L' : 'M'}${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join('');
+  const area = `${line}L${X(pts[pts.length - 1][0]).toFixed(1)},${H - m.b}L${X(pts[0][0]).toFixed(1)},${H - m.b}Z`;
+  const last = pts[pts.length - 1], lx = X(last[0]), ly = Y(last[1]);
+  const fresh = el._key !== o.key;  // draw-in animation only when the series changes
+  el.innerHTML = `<svg width="${W}" height="${H}">
+    <defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${color}" stop-opacity=".28"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>
+    <g class="axis">${g}</g>
+    <path class="area${fresh ? ' draw' : ''}" d="${area}" fill="url(#${gid})"/>
+    <path class="line${fresh ? ' draw' : ''}" d="${line}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+    ${o.live ? `<circle class="pulse" cx="${lx}" cy="${ly}" r="4" fill="${color}" style="animation-delay:-${(performance.now() % 1600) / 1000}s"/>` : ''}
+    <circle cx="${lx}" cy="${ly}" r="4" fill="${color}" stroke="${css('--surface-1')}" stroke-width="2"/>
+    <g class="hover" style="display:none"><line y1="${m.t}" y2="${H - m.b}" stroke="${css('--text-secondary')}" stroke-width="1"/>
+      <circle r="4.5" fill="${color}" stroke="${css('--surface-1')}" stroke-width="2"/></g>
+    <rect x="${m.l}" y="0" width="${W - m.l - m.r}" height="${H}" fill="transparent"/></svg><div class="tip"></div>`;
+  if (fresh) {
+    const p = el.querySelector('path.line'), len = p.getTotalLength();
+    p.style.setProperty('--len', len); p.style.strokeDasharray = len;
+    p.addEventListener('animationend', () => { p.style.strokeDasharray = ''; }, { once: true });
+    el._key = o.key;
+  }
+  const svg = el.querySelector('svg'), hov = svg.querySelector('.hover'), tip = el.querySelector('.tip'), rect = svg.querySelector('rect');
+  const show = mx => {
+    let best = pts[0];
+    for (const p of pts) if (Math.abs(X(p[0]) - mx) < Math.abs(X(best[0]) - mx)) best = p;
+    const px = X(best[0]), py = Y(best[1]);
+    hov.style.display = '';
+    hov.querySelector('line').setAttribute('x1', px); hov.querySelector('line').setAttribute('x2', px);
+    hov.querySelector('circle').setAttribute('cx', px); hov.querySelector('circle').setAttribute('cy', py);
+    tip.style.display = 'block';
+    tip.innerHTML = `${(o.fmtTipX || o.fmtX)(best[0])}<br><b>${o.fmtY(best[1])}</b>`;
+    tip.style.left = Math.min(px + 12, W - tip.offsetWidth) + 'px';
+    tip.style.top = Math.max(py - 46, 0) + 'px';
+  };
+  rect.addEventListener('mousemove', e => { el._mx = e.clientX - svg.getBoundingClientRect().left; show(el._mx); });
+  rect.addEventListener('mouseleave', () => { el._mx = null; hov.style.display = 'none'; tip.style.display = 'none'; });
+  if (el._mx != null) show(el._mx);  // keep the tooltip in place across live updates
+}
+
+// ---------- helpers
+function tempStatus(t) {
+  if (t == null) return ['', '--series-1'];
+  const [c, i, l] = t >= 70 ? ['--critical', '!', 'Throttle risk'] : t >= 60 ? ['--warning', '▲', 'Warm'] : ['--good', '✓', 'OK'];
+  return [`<span class="status" style="color:${css(c)}"><i>${i}</i>${l}</span>`, c];
+}
+const pickRun = runs => runs.find(r => r.path === selected);
+let barsKey = null;
+
+function renderEngineState(chat, engines) {
+  const phase = chat?.active?.phase;
+  // Latency round: the bridge's phase (restoring a chat, warming) while idle.
+  const prep = { restoring: 'Ready · restoring the last chat', warming: 'Ready · warming up' }[chat?.phase];
+  const status = phase === 'prefill' ? 'Prefill' : phase === 'decode' ? 'Decoding'
+    : chat?.status === 'ready' ? (prep ?? 'Ready') : chat?.status === 'loading' ? 'Loading'
+    : chat?.status === 'error' ? 'Error' : 'Offline';
+  const other = !chat && engines.length
+    ? ' · ' + engines.map(e => `${e.name} (PID ${e.pid})`).join(', ') : '';
+  $('state-dot').className = 'live-dot' + (chat?.status === 'ready' || engines.length ? ' on' : '');
+  $('state').textContent = `Chat · ${status}${chat?.pid ? ` · PID ${chat.pid}` : other}`;
+}
+
+function showProgress(name, text, pct) {
+  if (!name) {
+    $('run-progress').replaceChildren();
+    return;
+  }
+  if (!$('pbar')) $('run-progress').innerHTML = '<div class="card progress-card"><div style="display:flex;gap:12px;flex-wrap:wrap"><b id="pname"></b><span class="sub" id="ptext"></span><b id="pdoing" style="color:#4ade80"></b></div><div class="progress"><div id="pbar"></div></div><pre id="ptail" style="margin:10px 0 0;max-height:170px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:12px;opacity:.85" hidden></pre></div>';
+  $('pname').textContent = name;
+  $('ptext').textContent = text;
+  $('pbar').parentElement.hidden = pct == null;
+  if (pct != null) $('pbar').style.width = pct + '%';
+}
+
+function renderChat(chat) {
+  const active = chat?.active, m = active ?? chat?.latest;
+  const source = m?.source === 'api' ? 'Chat API' : 'Nova Desktop';
+  const label = m ? `${source} · request #${m.id}` : '';
+  const cached = m?.cached_tokens != null ? ` · ${m.cached_tokens} cached` : '';
+  if (active) {
+    const progress = m.phase === 'prefill'
+      ? (m.prefill_done != null
+        ? `Prefill · ${m.prefill_done} / ${m.prefill_tokens} new tokens read · ${fmt(m.prefill_tps)} tok/s · about ${dur(m.prefill_eta_s)} left${cached}`
+        : `Prefill · ${m.prompt_tokens} prompt tokens${cached}`)
+      : `Decoding · ${m.decode_tokens} output tokens`;
+    showProgress(label, `${progress} · ${dur(m.elapsed_ms / 1000)} elapsed`);
+    $('pdoing').textContent = m.phase === 'decode' && m.doing ? `Now: ${m.doing}` : (m.phase === 'prefill' ? 'Now: reading the prompt' : '');
+    const tail = $('ptail');
+    tail.hidden = !m.tail;
+    if (m.tail && tail.textContent !== m.tail) { tail.textContent = (m.output_chars > 600 ? '…' : '') + m.tail; tail.scrollTop = tail.scrollHeight; }
+  } else if (chat?.last_error || m?.phase === 'error') {
+    const failed = chat?.last_error ?? m;
+    const failedSource = failed.source === 'api' ? 'Chat API' : 'Nova Desktop';
+    showProgress(`${failedSource} · request #${failed.id}`, failed.detail || 'Inference ended with an error');
+  } else {
+    showProgress();
+  }
+  setTile('decode', m?.decode_tps, m ? `${m.decode_tokens} output tokens · ${active ? 'live' : 'last request'}` : 'Waiting for a chat request');
+  setTile('prefill', m?.prefill_tps, m ? (m.prefill_tokens != null
+    ? `${m.prefill_tokens} new tokens read · ${m.cached_tokens ?? 0} reused from cache`
+    : `${m.prompt_tokens} prompt tokens${cached}`) : '');
+  setTile('ttft', m?.ttft_ms == null ? null : m.ttft_ms / 1000,
+    m?.finished_at ? `${label} · ${fullClock(m.finished_at)}` : label);
+  // Round 9: engine build, speculative decoding and expert sources (from the
+  // engine's done line, so they describe the last finished request).
+  const info = chat?.engine_info || {};
+  const engine = m?.engine ?? info.engine ?? 'r8 or older';
+  const specOn = (m?.spec ?? info.spec) === 'on';
+  const num = v => v == null ? null : Number(v);
+  setTile('eff', num(m?.effective_tok_s) ?? m?.decode_tps,
+    `engine ${engine} · speculation ${specOn ? 'on' : 'off'}${m?.p50_ms ? ` · p50 ${m.p50_ms} ms/step` : ''}`);
+  setTile('spec', specOn && m?.spec_accept_rate != null ? 100 * num(m.spec_accept_rate) : null,
+    specOn ? `${fmt(num(m?.spec_tokens_per_pass), 2)} tokens per verify · ${m?.spec_mode ?? info.spec_mode ?? ''} · length ${m?.spec_len ?? info.spec_len ?? '—'} · ${m?.spec_passes ?? 0} passes${m?.spec_dflash_passes != null ? ` (lookup ${m.spec_lookup_passes}, DFlash ${m.spec_dflash_passes})` : ''} · ${m?.spec_refused ?? 0} refused`
+      : `off · mode ${info.spec_mode ?? '—'}`);
+  setTile('experts', num(m?.gpu_expert_pct),
+    m?.gpu_expert_pct != null ? `RAM ${fmt(num(m.ram_expert_pct), 0)}% · SSD ${fmt(num(m.ssd_expert_pct), 0)}% · ${m.ssd_read_mib} MiB read · prefetch useful ${fmt(num(m.prefetch_useful_pct), 0)}%` : 'Reported by Round 9 engines');
+
+  const key = `chat-${chat?.pid}-${m?.id}`;
+  $('d-prefill').textContent = m?.prefill_ms != null
+    ? `${m.prefill_tokens} new tokens in ${dur(m.prefill_ms / 1000)} · measured start and finish`
+    : 'Measured by the engine when prefill finishes';
+  const prefill = m?.prefill_ms > 0 ? [[0, 0], [m.prefill_ms / 1000, m.prefill_tokens]] : [];
+  lineChart($('c-prefill'), prefill, {
+    key: 'pf-' + key, fmtX: v => `${fmt(v)} s`, fmtY: v => `${v} tokens`,
+    empty: active ? 'Waiting for prefill to finish' : 'No chat prefill measured',
+  });
+  $('d-decode').textContent = 'Speed between tokens received by the chat bridge';
+  const samples = (m?.decode_steps || []).filter(([, ms]) => ms > 0).map(([i, ms]) => [i, 1000 / ms]);
+  lineChart($('c-decode'), samples, {
+    key: 'dc-' + key, live: !!active, fmtX: v => `#${v.toFixed(0)}`,
+    fmtY: v => `${fmt(v)} tok/s`, color: '--series-3', empty: 'Waiting for token timing samples',
+  });
+}
+
+function renderBenchmark(run) {
+  const sm = run.summary;
+  if (sm.prefill_total && !run.phases.prefill) {
+    const pct = 100 * sm.prefill_done / sm.prefill_total;
+    showProgress(run.name, `Prefill ${sm.prefill_done} / ${sm.prefill_total} tokens · ${fmt(sm.prefill_tps)} tok/s · about ${dur(sm.prefill_eta_s)} left`, pct);
+  } else showProgress();
+
+  const warmup = run.kind === 'probe';
+  setTile('decode', sm.last50_tps ?? sm.decode_tps, sm.last50_tps ? `last 50 · ${fmt(sm.decode_tps)} overall` : run.name);
+  setTile('prefill', sm.prefill_tps, sm.prompt_tokens ? `${sm.prompt_tokens} prompt tokens${warmup ? ' (warm-up)' : ''}` : '');
+  setTile('ttft', sm.ttft_s, `${run.kind} · ${run.name}`);
+
+  if (run.kind === 'long_context') {
+    $('d-prefill').textContent = `Tokens processed vs seconds · ${run.name}`;
+    lineChart($('c-prefill'), [[0, 0], ...run.prefill_progress.map(p => [p[0], p[1]])],
+      { key: 'pf' + run.path, live: !run.phases.prefill, fmtX: v => `${v.toFixed(0)} s`, fmtY: v => `${v} tokens`, empty: 'No prefill progress in this run' });
+  } else {
+    $('d-prefill').textContent = 'Tokens processed vs seconds (long_context runs)';
+    lineChart($('c-prefill'), [], { empty: 'Select a long_context run' });
+  }
+  if (run.decode_ms.length) {
+    $('d-decode').textContent = `tok/s for each generated token · ${run.name}`;
+    lineChart($('c-decode'), run.decode_ms.map((ms, i) => [i + 1, 1000 / ms]),
+      { key: 'dc' + run.path, live: !run.finished, fmtX: v => `#${v.toFixed(0)}`, fmtY: v => `${fmt(v)} tok/s`, color: '--series-3' });
+  } else {
+    $('d-decode').textContent = 'tok/s for each generated token (probe runs)';
+    lineChart($('c-decode'), [], { empty: sm.decode_tps ? `${fmt(sm.decode_tps)} tok/s average · per-token times come from probe runs` : 'No decode data in this run' });
+  }
+}
+
+function render(s) {
+  lastState = s;
+  const live = s.live || {}, runs = s.runs || [];
+  // With no run picked, a benchmark updated in the last 10 minutes fills the tiles unless a chat request is active
+  // or the Live chat button was pressed.
+  const running = runs.find(r => s.now - r.mtime < 600);
+  const run = pickRun(runs) ?? (!chatPinned && !s.chat?.active ? running : undefined);
+  renderEngineState(s.chat, live.engines || []);
+  $('chat-mode').setAttribute('aria-pressed', String(!run));
+  if (run) renderBenchmark(run);
+  else renderChat(s.chat);
+  renderLatency(s.chat);
+  const ssd = s.ssd;
+  if (!liveSample) renderLive({ ...live, ssd: ssd && { disks: ssd.disks, stamp: ssd.stamp, age_s: ssd.age_s } });
+
+  const prof = run && Object.entries(run.profile).filter(([, v]) => v >= 0.05).sort((a, b) => b[1] - a[1]);
+  if (prof && prof.length) {
+    const max = prof[0][1], key = run.path + prof.map(p => p[0]).join();
+    $('d-profile').textContent = `ms per token · ${run.name} · stages overlap, so they add up to more than the wall time`;
+    if (barsKey !== key) {
+      $('profile').innerHTML = prof.map(([k]) => `<div class="row"><div class="name">${k.replace(/_/g, ' ')}</div><div class="track"><div class="bar" data-k="${k}"></div></div><div class="val" data-v="${k}"></div></div>`).join('');
+      barsKey = key;
+    }
+    requestAnimationFrame(() => prof.forEach(([k, v], i) => {
+      const b = $('profile').querySelector(`[data-k="${k}"]`);
+      b.style.transitionDelay = `${i * 50}ms`; b.style.width = Math.max(1, 100 * v / max) + '%';
+      $('profile').querySelector(`[data-v="${k}"]`).textContent = `${fmt(v)} ms`;
+    }));
+  } else {
+    barsKey = null;
+    $('d-profile').textContent = 'ms per token (probe runs)';
+    $('profile').innerHTML = `<div class="empty" style="height:120px">${run ? 'No profile in the selected run' : 'Select a benchmark to view its per-stage profile'}</div>`;
+  }
+
+
+  $('runs').innerHTML = '<thead><tr><th>Run</th><th>Type</th><th>When</th><th class="num">Prompt</th><th class="num">Prefill tok/s</th><th class="num">First token</th><th class="num">Decode tok/s</th><th class="num">Last 50 tok/s</th><th>State</th></tr></thead><tbody>' +
+    runs.map(r => { const m = r.summary, live = !r.finished && s.now - r.mtime < 60; return `<tr data-path="${r.path.replace(/"/g, '&quot;')}" class="${r === run ? 'sel' : ''}">
+      <td>${r.name}</td><td>${r.kind}</td><td>${new Date(r.mtime * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</td>
+      <td class="num">${m.prompt_tokens ?? '—'}</td><td class="num">${fmt(m.prefill_tps)}</td><td class="num">${m.ttft_s != null ? dur(m.ttft_s) : '—'}</td>
+      <td class="num">${fmt(m.decode_tps)}</td><td class="num">${fmt(m.last50_tps)}</td><td><span class="badge${live ? ' run' : ''}">${r.finished ? 'done' : live ? 'running' : 'stopped'}</span></td></tr>`; }).join('') + '</tbody>';
+  $('runs').querySelectorAll('tbody tr').forEach(tr => tr.onclick = () => { selected = tr.dataset.path; chatPinned = false; render(lastState); });
+}
+
+// ---------- latency round: first-token breakdown of the active or last request
+const LAT_STEPS = [
+  ['wait_ready_ms', 'Waiting for the engine to load'], ['request_queue_wait_ms', 'Queue (another request first)'],
+  ['snapshot_save_ms', 'Saving the previous chat'], ['snapshot_restore_ms', 'Restoring a saved chat'],
+  ['engine_restore_ms', 'Checkpoint rewind (engine)'], ['prompt_render_ms', 'Prompt render'],
+  ['tokenization_ms', 'Tokenization'], ['prefill_ms', 'Prefill (new tokens)'], ['first_decode_ms', 'First decode step'],
+];
+const LAT_MARKS = [['first_token_ms', 'First token'], ['first_visible_token_ms', 'First visible word'],
+  ['first_sse_content_ms', 'First word sent'], ['total_request_ms', 'Whole request']];
+let latKey = null;
+function renderLatency(chat) {
+  const m = chat?.active ?? chat?.latest;
+  const steps = m ? LAT_STEPS.filter(([k]) => m[k] != null && m[k] > 0.5) : [];
+  const marks = m ? LAT_MARKS.filter(([k]) => m[k] != null) : [];
+  if (!m || (!steps.length && !marks.length)) {
+    $('lat').innerHTML = '<div class="empty" style="height:80px">Latency numbers come with the latency-round chat bridge (after its next request)</div>';
+    latKey = null;
+  } else {
+    const all = [...steps, ...marks], max = Math.max(...all.map(([k]) => m[k]));
+    const key = all.map(([k]) => k).join();
+    if (latKey !== key) {
+      $('lat').innerHTML = all.map(([k, label]) => `<div class="row"><div class="name">${label}</div><div class="track"><div class="bar" data-lk="${k}"${LAT_MARKS.some(x => x[0] === k) ? ' style="background:var(--series-3)"' : ''}></div></div><div class="val" data-lv="${k}"></div></div>`).join('');
+      latKey = key;
+    }
+    all.forEach(([k]) => {
+      $('lat').querySelector(`[data-lk="${k}"]`).style.width = Math.max(1, 100 * m[k] / max) + '%';
+      $('lat').querySelector(`[data-lv="${k}"]`).textContent = m[k] >= 1000 ? `${fmt(m[k] / 1000, 2)} s` : `${fmt(m[k], 0)} ms`;
+    });
+    const reuse = { extend: 'continued the cached chat', checkpoint: `went back to an in-engine checkpoint${m.rewind ? ` at ${m.rewind} tokens` : ''}`,
+      snapshot: 'restored a saved chat from disk', none: 'read the whole prompt' }[m.reuse] ?? (m.reuse || '—');
+    $('d-lat').textContent = `request #${m.id} · ${m.priority ?? 'interactive'} · ${reuse} · ${m.cached_tokens ?? 0} of ${m.prompt_tokens ?? '—'} prompt tokens reused`
+      + (m.cold ? ' · arrived while the engine was loading' : '') + (m.first_after_start ? ' · first request after start' : '');
+  }
+  const t = chat?.timings || {}, p = chat?.prepare || {}, c = chat?.checkpoints || {}, q = chat?.sequence || {};
+  const bits = [];
+  if (t.engine_load_ms != null) bits.push(`engine load ${dur(t.engine_load_ms / 1000)} (weights ${t.model_open_ms != null ? dur(t.model_open_ms / 1000) : '—'}, CUDA/init ${t.forward_init_ms != null ? dur(t.forward_init_ms / 1000) : '—'})`);
+  if (p.mode) bits.push(`prepare ${p.mode}${p.total_ms != null ? ` ${dur(p.total_ms / 1000)}` : ''}${p.restore ? ` · restore ${p.restore}${p.restore_tokens ? ` (${p.restore_tokens} tokens)` : ''}` : ''}${p.probe ? ` · probe ${p.probe}` : ''}`);
+  if (t.model_swap_ms != null) bits.push(`model swap ${dur(t.model_swap_ms / 1000)}`);
+  if (t.background_restore_ms != null) bits.push(`background restore ${dur(t.background_restore_ms / 1000)}`);
+  if (c.list) bits.push(`checkpoints ${c.list.length ? c.list.join(', ') : 'none'}${c.mib != null ? ` (${c.mib} MiB)` : ''}${c.incremental_limit ? ` · short-prompt limit ${c.incremental_limit}` : ''}`);
+  if (q.origin) bits.push(`engine holds ${q.tokens} tokens (${q.origin}${q.exact ? '' : ', cut short'}${q.saved ? ', saved' : ''})${q.main_chat_tokens ? ` · main chat ${q.main_chat_tokens}` : ''}`);
+  if (chat?.busy) bits.push(`busy (${chat.busy_priority})${chat.waiting ? ` · ${chat.waiting} waiting` : ''}`);
+  $('d-lat-state').textContent = bits.join(' · ');
+}
+
+// ---------- live sensors: streamed 10 times a second, drawn smoothly in between
+let liveSample = null, lastLive = 0, rate = 0, lastChartDraw = 0;
+function renderLive(L) {
+  const g = L.gpu || {}, engines = L.engines || [], running = engines.length > 0, s = lastState;
+  const now = L.t || Date.now() / 1000;
+
+  const ssd = L.ssd, model = ssd && ssd.disks.find(d => d.name.includes('LEGEND 960'));
+  const ssdLive = ssd && ssd.age_s < 5;
+  const [tStatus, tColor] = tempStatus(model && model.temp_c);
+  setTile('ssd', model ? model.temp_c : null, model ? `${tStatus} · peak ${model.max_c ?? '—'} °C${ssdLive ? '' : ' · not live'}` : 'start the admin logger', tColor);
+  const chatEngine = engines.find(e => e.pid === L.engine_read_pid);
+  const readNote = L.engine_read_pid
+    ? `Chat PID ${L.engine_read_pid} · ${fmt(chatEngine?.read_total_gb)} GB read`
+    : running ? `${fmt(engines.reduce((a, e) => a + e.read_total_gb, 0))} GB read by engines` : 'engine idle';
+  setTile('read', running ? L.engine_read_mb_s : null, readNote);
+  setTile('gpu', g.util_pct, g.temp_c != null ? `${g.temp_c} °C · ${g.clock_mhz ?? '—'} MHz${g.power_w != null ? ` · ${fmt(g.power_w, 0)} W` : ''}` : '', g.util_pct > 85 ? '--series-2' : '--series-1');
+  setTile('vram', g.vram_used_mib != null ? g.vram_used_mib / 1024 : null, `of ${fmt(g.vram_total_mib / 1024, 0)} GB`, '--series-2');
+  setTile('ram', L.ram_used_gb, `of ${fmt(L.ram_total_gb, 0)} GB · CPU ${fmt(L.cpu_pct, 0)} %`, L.ram_used_gb > 29 ? '--warning' : '--series-3');
+
+  $('n-ssd').textContent = model ? `${model.temp_c} °C` : '';
+  $('n-read').textContent = running ? `${fmt(L.engine_read_mb_s)} MB/s` : '';
+  $('n-gpu').textContent = g.util_pct != null ? `${g.util_pct} %` : '';
+  $('n-vram').textContent = g.vram_used_mib != null ? `${fmt(g.vram_used_mib / 1024, 2)} GB` : '';
+  $('d-disks').textContent = ssd ? `${ssdLive ? 'Live' : 'Last reading'} at ${ssd.stamp}${ssdLive ? '' : ` · logger stopped ${dur(ssd.age_s)} ago`}` : 'No SSD log found';
+  $('disks').innerHTML = '<thead><tr><th>Disk</th><th class="num">Now</th><th class="num">Peak recorded</th><th>Status</th></tr></thead><tbody>' +
+    (ssd ? ssd.disks.map(d => `<tr><td>${d.name}${d.name.includes('LEGEND 960') ? ' (G:, model)' : ''}</td><td class="num">${d.temp_c} °C</td><td class="num">${d.max_c ? d.max_c + ' °C' : '—'}</td><td>${tempStatus(d.temp_c)[0]}</td></tr>`).join('') : '') + '</tbody>';
+
+  // charts: one point per second of history plus the newest live point, redrawn ~5x/s
+  if (!s || performance.now() - lastChartDraw < 190) return;
+  lastChartDraw = performance.now();
+  const h = (s.history || []).filter(p => p.t >= now - WINDOW_S);
+  const tail = { t: now, read: L.engine_read_mb_s, gpu_util: g.util_pct, vram: g.vram_used_mib != null ? g.vram_used_mib / 1024 : null };
+  const pts = k => [...h.map(p => [p.t, p[k]]), [tail.t, tail[k]]];
+  const timeX = { fmtX: clock, fmtTipX: fullClock, xMin: now - WINDOW_S, xMax: now, live: true };
+  const sh = s.ssd ? s.ssd.history.filter(p => p[0] >= now - 1800) : [];
+  if (model && ssdLive) sh.push([now, model.temp_c]);
+  $('d-ssd').textContent = ssdLive ? '°C, live · the drive sensor updates about once a second · throttling starts around 70 °C' : '°C from the admin logger (not live right now) · throttling starts around 70 °C';
+  lineChart($('c-ssd'), sh, { key: 'ssd', fmtX: clock, fmtTipX: fullClock, live: ssdLive, fmtY: v => `${v} °C`, threshold: 70, thresholdLabel: '70 °C throttle', yMax: 85, empty: 'Run Start-SSD-Logger-Admin.cmd' });
+  const reads = [...h.filter(p => p.read_pid === L.engine_read_pid).map(p => [p.t, p.read]), [tail.t, tail.read]];
+  lineChart($('c-read'), reads, { ...timeX, key: 'read' + L.engine_read_pid, fmtY: v => `${fmt(v)} MB/s`, color: '--series-3' });
+  lineChart($('c-gpu'), pts('gpu_util'), { ...timeX, key: 'gpu', fmtY: v => `${fmt(v, 0)} %`, yMax: 100 });
+  lineChart($('c-vram'), pts('vram'), { ...timeX, key: 'vram', fmtY: v => `${fmt(v, 2)} GB`, yMax: 8, color: '--series-2' });
+}
+
+function connectStream() {
+  const es = new EventSource('/api/stream');
+  es.onmessage = e => {
+    liveSample = JSON.parse(e.data);
+    const t = performance.now();
+    if (lastLive) rate = rate ? rate * 0.8 + 0.2 * (1000 / (t - lastLive)) : 1000 / (t - lastLive);
+    lastLive = t;
+    renderLive(liveSample);
+  };
+  es.onerror = () => {
+    $('state').textContent = 'Monitor server not reachable · reconnecting';
+    $('state-dot').className = 'live-dot';
+  };
+}
+
+// runs, history and profiles: refreshed every second
+async function poll() {
+  try {
+    const r = await fetch('/api/state', { cache: 'no-store' });
+    render(await r.json());
+    lastOk = Date.now();
+  } catch (e) { /* the stream's error handler reports the outage */ }
+  setTimeout(poll, Math.max(100, 1000 - (Date.now() - lastOk)));
+}
+
+// Round 10 request history: refreshed every 5 seconds (old monitor servers or
+// chat bridges without /metrics/history show a note instead).
+async function pollHistory() {
+  try {
+    const r = await fetch('/api/history', { cache: 'no-store' });
+    const h = r.ok ? await r.json() : { unavailable: true, records: [] };
+    renderHistory(h);
+  } catch (e) { renderHistory({ unavailable: true, records: [] }); }
+  setTimeout(pollHistory, 5000);
+}
+function renderHistory(h) {
+  const rows = (h.records || []).slice(-25).reverse();
+  const n = v => v == null || v === '' ? '—' : (typeof v === 'number' ? fmt(v) : v);
+  $('d-hist').textContent = h.unavailable
+    ? 'Request history needs the Round 10 chat bridge and monitor server (restart them to enable)'
+    : `${(h.records || []).length} recent requests · ${h.path || ''}`;
+  $('hist').innerHTML = '<thead><tr><th>When</th><th>Source</th><th>Engine</th><th>Mode</th><th class="num">Prompt</th><th class="num">New</th><th>Reuse</th><th class="num">Prefill ms</th><th class="num">First word</th><th class="num">Output</th><th class="num">Decode tok/s</th><th class="num">Effective</th><th class="num">Accept</th><th class="num">Tok/pass</th><th class="num">Lookup / DFlash passes</th><th class="num">SSD MiB</th><th>End</th></tr></thead><tbody>' +
+    rows.map(r => `<tr><td>${r.finished_at ? fullClock(r.finished_at) : '—'}</td><td>${r.source ?? '—'}</td><td>${r.engine ?? '—'}</td><td>${r.spec === 'on' ? (r.spec_mode ?? 'on') : 'off'}${r.prefill_mode === 'incremental' ? ' · inc' : ''}</td>
+      <td class="num">${n(r.prompt_tokens)}</td><td class="num">${n(r.prefill_tokens ?? r.prefill_new)}</td><td>${r.reuse ?? '—'}${r.priority === 'background' ? ' · bg' : ''}</td><td class="num">${n(r.prefill_ms)}</td><td class="num">${r.first_visible_token_ms != null ? dur(r.first_visible_token_ms / 1000) : (r.first_token_ms != null ? dur(r.first_token_ms / 1000) : '—')}</td><td class="num">${n(r.decode_tokens)}</td>
+      <td class="num">${n(r.decode_tps)}</td><td class="num">${n(r.effective_tok_s)}</td><td class="num">${r.spec_accept_rate != null ? fmt(100 * r.spec_accept_rate, 0) + '%' : '—'}</td><td class="num">${n(r.spec_tokens_per_pass)}</td>
+      <td class="num">${r.spec_lookup_passes ?? '—'} / ${r.spec_dflash_passes ?? '—'}</td><td class="num">${n(r.ssd_read_mib)}</td><td>${r.reason ?? '—'}</td></tr>`).join('') + '</tbody>';
+}
+
+// "updated N ms ago", redrawn every animation frame
+function clockFrame() {
+  const ago = lastLive ? performance.now() - lastLive : null;
+  const text = ago == null ? 'Connecting…' : ago < 3000 ? 'Live' : 'Reconnecting…';
+  if ($('updated').textContent !== text) $('updated').textContent = text;
+  $('tick').classList.toggle('on', text === 'Live');
+  requestAnimationFrame(clockFrame);
+}
+buildTiles();
+$('chat-mode').onclick = () => { selected = null; chatPinned = true; if (lastState) render(lastState); };
+poll();
+pollHistory();
+connectStream();
+requestAnimationFrame(clockFrame);
+addEventListener('resize', () => { document.querySelectorAll('.chart').forEach(c => c._key = c._key); lastState && render(lastState); });
+</script>
+</body>
+</html>

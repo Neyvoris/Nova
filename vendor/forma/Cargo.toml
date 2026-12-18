@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/forma-core",
+    "crates/forma-lang",
+    "crates/forma-cli",
+    "crates/forma-mcp",
+    "crates/forma-server",
+    "crates/forma-wasm",
+    "crates/forma-print",
+]
+default-members = [
+    "crates/forma-core",
+    "crates/forma-lang",
+    "crates/forma-cli",
+    "crates/forma-mcp",
+]
+
+[workspace.package]
+version = "0.4.5"
+edition = "2021"
+rust-version = "1.82"
+license = "GPL-3.0-or-later"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+# Base group at lower priority so individual settings below win.
+all = { level = "warn", priority = -1 }
+
+# Safety & panics: prefer Result / combinators, and justify every intentional panic or unsafe op.
+unwrap_used = "warn"
+expect_used = "allow"
+panic_in_result_fn = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+
+# Suppressions must explain themselves and expire when stale (requires rust-version >= 1.81).
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+
+# Hygiene & allocation discipline.
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"
+string_add = "warn"
+wildcard_imports = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.static-release]
+inherits = "release"
+lto = true
+codegen-units = 1
+strip = "symbols"

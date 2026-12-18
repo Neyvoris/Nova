@@ -1,0 +1,5 @@
+# Tailored Forma clippy configuration (adapted from BeautifulRust).
+# Allow unwrap, expect, and printing in tests, where a panic is the assertion.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true

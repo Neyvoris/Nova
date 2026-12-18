@@ -1,0 +1,8 @@
+base = box(0.080, 0.050, 0.024, at=(-0.045, 0, 0), z0=0)
+  | bevel(vertical, 0.004, segs=2)
+  | shell(0.003, open_top=true)
+  | mat("enclosure_dark", color=(0.18, 0.20, 0.24))
+
+lid = box(0.080, 0.050, 0.005, at=(0.045, 0, 0), z0=0)
+  | bevel(vertical, 0.004, segs=2)
+  | mat("lid_orange", color=(0.92, 0.42, 0.12))

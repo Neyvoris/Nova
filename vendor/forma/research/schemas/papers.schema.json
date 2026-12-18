@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forma-print.local/schemas/papers.schema.json",
+  "title": "Forma-Print Academic Paper Record",
+  "description": "Schema for mesh optimization and 3D-modeling-for-3D-printing academic papers in research/corpus/papers.jsonl.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "title",
+    "authors",
+    "year",
+    "venue",
+    "category",
+    "doi_or_arxiv_id",
+    "url",
+    "summary",
+    "key_algorithm",
+    "relevance_to_forma_print",
+    "source_verified"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]*$",
+      "minLength": 3,
+      "description": "Unique kebab-case or snake_case identifier (e.g., luo-2012-chopper)."
+    },
+    "title": {
+      "type": "string",
+      "minLength": 5,
+      "pattern": "\\S",
+      "description": "Exact verified paper title."
+    },
+    "authors": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S"
+      },
+      "description": "Non-empty list of verified author names."
+    },
+    "year": {
+      "type": "integer",
+      "minimum": 1990,
+      "maximum": 2030,
+      "description": "Integer publication year."
+    },
+    "venue": {
+      "type": "string",
+      "minLength": 2,
+      "pattern": "\\S",
+      "description": "Verified journal, conference, or repository venue."
+    },
+    "category": {
+      "type": "string",
+      "enum": [
+        "printability_optimization",
+        "overhang_support_minimization",
+        "structural_wall_thickness",
+        "hollowing_drainage_suction",
+        "decomposition_packing_interlocking",
+        "clearance_tolerance_orientation",
+        "multi_axis_curved_slicing"
+      ],
+      "description": "Primary research taxonomy category."
+    },
+    "doi_or_arxiv_id": {
+      "type": "string",
+      "minLength": 3,
+      "pattern": "\\S",
+      "description": "Verified DOI, arXiv ID, or explicit unavailable marker on a primary page."
+    },
+    "url": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https?://[A-Za-z0-9.-]+\\.[A-Za-z]{2,}(?:/[^\\s]*)?$",
+      "description": "Verified primary source URL (DOI resolver, publisher page, or arXiv)."
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 30,
+      "pattern": "\\S",
+      "description": "Technical summary of problem, method, and findings."
+    },
+    "key_algorithm": {
+      "type": "string",
+      "minLength": 30,
+      "pattern": "\\S",
+      "description": "Concrete algorithmic formulation (data structures, objective, geometric criteria)."
+    },
+    "relevance_to_forma_print": {
+      "type": "string",
+      "minLength": 20,
+      "pattern": "\\S",
+      "description": "Engineering mapping to forma-print DFM checks, orientation, export, or Tier 2/3 ops."
+    },
+    "source_verified": {
+      "type": "boolean",
+      "description": "Whether bibliographic fields and primary URL were independently verified."
+    }
+  }
+}

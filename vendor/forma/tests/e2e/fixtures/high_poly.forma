@@ -1,0 +1,4 @@
+part = torus(0.030, 0.010)
+  | subsurf(levels=2, crease=false)
+  | align_z0(0)
+  | mat("pla_silver", color=(0.78, 0.80, 0.84), metallic=0.3, roughness=0.4)

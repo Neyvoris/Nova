@@ -1,0 +1,523 @@
+{
+  "timestamp_utc": "2026-12-03T18:56:24Z",
+  "tracks": [
+    "A",
+    "B",
+    "C",
+    "D"
+  ],
+  "dry_run": false,
+  "track_A": {
+    "baseline": {
+      "perf_bench_ms": 33.02,
+      "heavy_csg_ms": 47.431,
+      "combined_ms": 80.451,
+      "glb_sha256": "102c4dd889ad9f93"
+    },
+    "best": {
+      "perf_bench_ms": 32.11,
+      "heavy_csg_ms": 45.218,
+      "combined_ms": 77.328,
+      "glb_sha256": "0671a5081b3fa841"
+    },
+    "best_knobs": {
+      "bvh_leaf": "8",
+      "par_tris": "8_000",
+      "max_batch_tools": "4",
+      "max_batch_faces": "256",
+      "ratio_guard": "0.04"
+    },
+    "total_gain_pct": 3.88,
+    "kept_count": 2,
+    "history": [
+      {
+        "round": 0,
+        "knobs": {
+          "bvh_leaf": "4",
+          "par_tris": "8_000",
+          "max_batch_tools": "4",
+          "max_batch_faces": "256",
+          "ratio_guard": "0.02"
+        },
+        "metrics": {
+          "perf_bench_ms": 33.02,
+          "heavy_csg_ms": 47.431,
+          "combined_ms": 80.451,
+          "glb_sha256": "102c4dd889ad9f93"
+        },
+        "kept": true
+      },
+      {
+        "round": 1,
+        "knobs": {
+          "bvh_leaf": "2",
+          "par_tris": "8_000",
+          "max_batch_tools": "4",
+          "max_batch_faces": "256",
+          "ratio_guard": "0.02"
+        },
+        "metrics": {
+          "perf_bench_ms": 32.83,
+          "heavy_csg_ms": 47.32,
+          "combined_ms": 80.15,
+          "glb_sha256": "a56f9a44fb3ecb68"
+        },
+        "gain_pct": 0.37,
+        "kept": false
+      },
+      {
+        "round": 2,
+        "knobs": {
+          "bvh_leaf": "4",
+          "par_tris": "2_000",
+          "max_batch_tools": "4",
+          "max_batch_faces": "256",
+          "ratio_guard": "0.02"
+        },
+        "metrics": {
+          "perf_bench_ms": 32.81,
+          "heavy_csg_ms": 48.642,
+          "combined_ms": 81.452,
+          "glb_sha256": "102c4dd889ad9f93"
+        },
+        "gain_pct": -1.24,
+        "kept": false
+      },
+      {
+        "round": 3,
+        "knobs": {
+          "bvh_leaf": "4",
+          "par_tris": "8_000",
+          "max_batch_tools": "2",
+          "max_batch_faces": "256",
+          "ratio_guard": "0.02"
+        },
+        "metrics": {
+          "perf_bench_ms": 33.57,
+          "heavy_csg_ms": 60.835,
+          "combined_ms": 94.405,
+          "glb_sha256": "f53bab00d70feca3"
+        },
+        "gain_pct": -17.34,
+        "kept": false
+      },
+      {
+        "round": 4,
+        "knobs": {
+          "bvh_leaf": "8",
+          "par_tris": "8_000",
+          "max_batch_tools": "4",
+          "max_batch_faces": "256",
+          "ratio_guard": "0.02"
+        },
+        "metrics": {
+          "perf_bench_ms": 32.76,
+          "heavy_csg_ms": 45.643,
+          "combined_ms": 78.403,
+          "glb_sha256": "0671a5081b3fa841"
+        },
+        "gain_pct": 2.55,
+        "kept": true
+      },
+      {
+        "round": 5,
+        "knobs": {
+          "bvh_leaf": "8",
+          "par_tris": "8_000",
+          "max_batch_tools": "4",
+          "max_batch_faces": "128",
+          "ratio_guard": "0.02"
+        },
+        "metrics": {
+          "perf_bench_ms": 32.25,
+          "heavy_csg_ms": 45.198,
+          "combined_ms": 77.448,
+          "glb_sha256": "0671a5081b3fa841"
+        },
+        "gain_pct": 2.18,
+        "kept": false
+      },
+      {
+        "round": 6,
+        "knobs": {
+          "bvh_leaf": "8",
+          "par_tris": "8_000",
+          "max_batch_tools": "4",
+          "max_batch_faces": "256",
+          "ratio_guard": "0.04"
+        },
+        "metrics": {
+          "perf_bench_ms": 32.73,
+          "heavy_csg_ms": 45.509,
+          "combined_ms": 78.239,
+          "glb_sha256": "0671a5081b3fa841"
+        },
+        "gain_pct": 1.19,
+        "kept": true
+      },
+      {
+        "round": 8,
+        "knobs": {
+          "bvh_leaf": "8",
+          "par_tris": "1_000",
+          "max_batch_tools": "4",
+          "max_batch_faces": "768",
+          "ratio_guard": "0.04"
+        },
+        "metrics": {
+          "perf_bench_ms": 32.18,
+          "heavy_csg_ms": 44.393,
+          "combined_ms": 76.573,
+          "glb_sha256": "0671a5081b3fa841"
+        },
+        "gain_pct": 0.98,
+        "kept": false
+      },
+      {
+        "round": 9,
+        "knobs": {
+          "bvh_leaf": "16",
+          "par_tris": "8_000",
+          "max_batch_tools": "4",
+          "max_batch_faces": "256",
+          "ratio_guard": "0.02"
+        },
+        "metrics": {
+          "perf_bench_ms": 32.86,
+          "heavy_csg_ms": 45.32,
+          "combined_ms": 78.18,
+          "glb_sha256": "e3ffa6ebc3fe46e2"
+        },
+        "gain_pct": -1.1,
+        "kept": false
+      },
+      {
+        "round": 10,
+        "knobs": {
+          "bvh_leaf": "8",
+          "par_tris": "6_000",
+          "max_batch_tools": "4",
+          "max_batch_faces": "256",
+          "ratio_guard": "0.04"
+        },
+        "metrics": {
+          "perf_bench_ms": 32.14,
+          "heavy_csg_ms": 45.43,
+          "combined_ms": 77.57,
+          "glb_sha256": "0671a5081b3fa841"
+        },
+        "gain_pct": -0.31,
+        "kept": false
+      },
+      {
+        "round": 11,
+        "knobs": {
+          "bvh_leaf": "8",
+          "par_tris": "8_000",
+          "max_batch_tools": "4",
+          "max_batch_faces": "256",
+          "ratio_guard": "0.01"
+        },
+        "metrics": {
+          "perf_bench_ms": 32.44,
+          "heavy_csg_ms": 44.722,
+          "combined_ms": 77.162,
+          "glb_sha256": "0671a5081b3fa841"
+        },
+        "gain_pct": 0.21,
+        "kept": false
+      },
+      {
+        "round": 12,
+        "knobs": {
+          "bvh_leaf": "2",
+          "par_tris": "8_000",
+          "max_batch_tools": "4",
+          "max_batch_faces": "256",
+          "ratio_guard": "0.04"
+        },
+        "metrics": {
+          "perf_bench_ms": 32.48,
+          "heavy_csg_ms": 46.386,
+          "combined_ms": 78.866,
+          "glb_sha256": "a56f9a44fb3ecb68"
+        },
+        "gain_pct": -1.99,
+        "kept": false
+      },
+      {
+        "round": 15,
+        "knobs": {
+          "bvh_leaf": "12",
+          "par_tris": "8_000",
+          "max_batch_tools": "4",
+          "max_batch_faces": "256",
+          "ratio_guard": "0.04"
+        },
+        "metrics": {
+          "perf_bench_ms": 33.42,
+          "heavy_csg_ms": 46.553,
+          "combined_ms": 79.973,
+          "glb_sha256": "3024702a094d70bd"
+        },
+        "gain_pct": -3.42,
+        "kept": false
+      },
+      {
+        "round": 17,
+        "knobs": {
+          "bvh_leaf": "8",
+          "par_tris": "12_000",
+          "max_batch_tools": "4",
+          "max_batch_faces": "256",
+          "ratio_guard": "0.04"
+        },
+        "metrics": {
+          "perf_bench_ms": 32.89,
+          "heavy_csg_ms": 44.526,
+          "combined_ms": 77.416,
+          "glb_sha256": "0671a5081b3fa841"
+        },
+        "gain_pct": -0.11,
+        "kept": false
+      },
+      {
+        "round": 18,
+        "knobs": {
+          "bvh_leaf": "12",
+          "par_tris": "8_000",
+          "max_batch_tools": "4",
+          "max_batch_faces": "256",
+          "ratio_guard": "0.005"
+        },
+        "metrics": {
+          "perf_bench_ms": 33.18,
+          "heavy_csg_ms": 46.193,
+          "combined_ms": 79.373,
+          "glb_sha256": "3024702a094d70bd"
+        },
+        "gain_pct": -2.64,
+        "kept": false
+      },
+      {
+        "round": 20,
+        "knobs": {
+          "bvh_leaf": "8",
+          "par_tris": "8_000",
+          "max_batch_tools": "4",
+          "max_batch_faces": "384",
+          "ratio_guard": "0.04"
+        },
+        "metrics": {
+          "perf_bench_ms": 32.52,
+          "heavy_csg_ms": 45.061,
+          "combined_ms": 77.581,
+          "glb_sha256": "0671a5081b3fa841"
+        },
+        "gain_pct": -0.33,
+        "kept": false
+      },
+      {
+        "round": 21,
+        "knobs": {
+          "bvh_leaf": "8",
+          "par_tris": "4_000",
+          "max_batch_tools": "4",
+          "max_batch_faces": "256",
+          "ratio_guard": "0.005"
+        },
+        "metrics": {
+          "perf_bench_ms": 32.1,
+          "heavy_csg_ms": 45.233,
+          "combined_ms": 77.333,
+          "glb_sha256": "0671a5081b3fa841"
+        },
+        "gain_pct": -0.01,
+        "kept": false
+      },
+      {
+        "round": 22,
+        "knobs": {
+          "bvh_leaf": "8",
+          "par_tris": "4_000",
+          "max_batch_tools": "4",
+          "max_batch_faces": "768",
+          "ratio_guard": "0.04"
+        },
+        "metrics": {
+          "perf_bench_ms": 32.79,
+          "heavy_csg_ms": 46.583,
+          "combined_ms": 79.373,
+          "glb_sha256": "0671a5081b3fa841"
+        },
+        "gain_pct": -2.64,
+        "kept": false
+      },
+      {
+        "round": 24,
+        "knobs": {
+          "bvh_leaf": "8",
+          "par_tris": "1_000",
+          "max_batch_tools": "4",
+          "max_batch_faces": "256",
+          "ratio_guard": "0.04"
+        },
+        "metrics": {
+          "perf_bench_ms": 32.19,
+          "heavy_csg_ms": 43.051,
+          "combined_ms": 75.241,
+          "glb_sha256": "0671a5081b3fa841"
+        },
+        "gain_pct": 2.7,
+        "kept": false
+      }
+    ]
+  },
+  "track_B": {
+    "schema_o200k_tokens": 788,
+    "under_800_gate": true,
+    "per_tool_tokens": {
+      "eval": 503,
+      "inspect": 76,
+      "tx": 67,
+      "export": 140
+    },
+    "topic_tokens": {
+      "deform": 181,
+      "curves": 167,
+      "uv": 110,
+      "remesh": 113,
+      "scene": 141
+    },
+    "error_scent_passed": 12,
+    "error_scent_total": 12,
+    "error_scent_rate": 1.0,
+    "delta_first_12part": {
+      "full_inspect_tokens": 1091,
+      "incremental_edit_tokens": 174,
+      "readonly_query_tokens": 118,
+      "single_part_inspect_tokens": 100,
+      "edit_reduction_pct": 84.1,
+      "query_reduction_pct": 89.2,
+      "drill_reduction_pct": 90.8
+    },
+    "cases": [
+      {
+        "id": "typo_kwarg_box",
+        "ok": true,
+        "is_error": true,
+        "msg": "ERR: line 1: box(): unknown keyword argument 'widht' \u2014 did you mean 'width'? (valid: sx, x, w, width, sy, y, d, depth, sz, z, h, height, rot"
+      },
+      {
+        "id": "typo_kwarg_bevel",
+        "ok": true,
+        "is_error": true,
+        "msg": "ERR: line 1: | bevel(): unknown keyword argument 'wdth' \u2014 did you mean 'width'? (valid: edges, w, width, r, radius, segs, segments)"
+      },
+      {
+        "id": "unknown_kwarg",
+        "ok": true,
+        "is_error": true,
+        "msg": "ERR: line 1: box(): unknown keyword argument 'bogus' (valid: sx, x, w, width, sy, y, d, depth, sz, z, h, height, rot, rotate, at, center, z0"
+      },
+      {
+        "id": "unknown_part_inspect",
+        "ok": true,
+        "is_error": true,
+        "msg": "ERR: unknown part 'ghost_part' (existing parts: none)"
+      },
+      {
+        "id": "unknown_topic",
+        "ok": true,
+        "is_error": true,
+        "msg": "ERR: unknown spec topic 'fluid_sim' (valid: deform, curves, uv, remesh, scene)"
+      },
+      {
+        "id": "unknown_tx",
+        "ok": true,
+        "is_error": true,
+        "msg": "ERR: unknown tx action 'rebase' (valid: checkpoint, rollback, undo, reset)"
+      },
+      {
+        "id": "missing_export_path",
+        "ok": true,
+        "is_error": true,
+        "msg": "ERR: missing 'path' or non-empty 'paths'"
+      },
+      {
+        "id": "bad_view_name",
+        "ok": true,
+        "is_error": true,
+        "msg": "ERR: scene has no parts to export"
+      },
+      {
+        "id": "bad_eval_out",
+        "ok": true,
+        "is_error": true,
+        "msg": "ERR: every entry in 'out' must be a non-empty string"
+      },
+      {
+        "id": "empty_cut_strict",
+        "ok": true,
+        "is_error": true,
+        "msg": "ERR: line 1: invariant violation on 'p': empty result: no geometry is left (for cut/intersect the tool contains the part, the operands do no"
+      },
+      {
+        "id": "neg_dims_box",
+        "ok": true,
+        "is_error": true,
+        "msg": "ERR: line 1: box(): box requires positive dimensions (sx=-1, sy=2, sz=2)"
+      },
+      {
+        "id": "unknown_tool",
+        "ok": true,
+        "is_error": true,
+        "msg": "ERR: unknown tool 'sculpt_clay' (valid: eval, inspect, tx, export)"
+      }
+    ]
+  },
+  "track_C": {
+    "workloads": 13,
+    "legacy_total_turns": 52,
+    "fused_total_turns": 13,
+    "turn_reduction_factor": 4.0,
+    "legacy_median_ms": 13.09,
+    "fused_iso_median_ms": 11.4,
+    "speedup_local_ms": 1.15,
+    "quad_median_png_bytes": 29794,
+    "iso_median_png_bytes": 28963,
+    "legacy_text_tokens": 2685,
+    "fused_text_tokens": 2698,
+    "watcher_vs_blind": {
+      "trials": 12,
+      "blind_critic_regressions": 12,
+      "watcher_regressions": 0,
+      "watcher_stale_detected": 12,
+      "watcher_zero_regression_gate": true
+    }
+  },
+  "track_D": {
+    "clean_corpus_size": 14,
+    "fail_corpus_size": 14,
+    "false_positives": 0,
+    "fpr_pct": 0.0,
+    "true_positives": 13,
+    "recall_pct": 92.9,
+    "calibrated_thresholds": {
+      "wall_proxy_min": 0.005,
+      "aspect_max": 20.0,
+      "grazing_max": 0.001,
+      "degen_ratio_max": 0.005,
+      "flag_raw_box": 1.0
+    },
+    "missed_failures": [
+      "intersecting_parts"
+    ],
+    "clean_feature_bounds": {
+      "min_wall_proxy_seen": 0.03168,
+      "max_aspect_seen": 10.0,
+      "max_degen_ratio_seen": 0.00191
+    }
+  },
+  "total_elapsed_s": 224.84
+}

@@ -1,0 +1,94 @@
+"""Nova local video backend for Hermes: Wan 2.2 I2V A14B Uncensored (rzgar) on this PC.
+
+image_url given  -> image-to-video with the selected Wan checkpoint.
+no image         -> text-to-video as a chain: Qwen4 splits the request into a
+                    first-frame scene and a motion prompt, Qwen Image paints the
+                    first frame, Wan animates it. (The selected checkpoint is
+                    image-to-video only; no other video model is used.)
+The call blocks until the clip is ready and Qwen4 is loaded again.
+"""
+from __future__ import annotations
+
+import importlib.util
+import logging
+from pathlib import Path
+from typing import Any, Optional
+
+from agent.video_gen_provider import error_response, success_response, VideoGenProvider
+
+logger = logging.getLogger(__name__)
+_spec = importlib.util.spec_from_file_location("nova_mm_client_vid", Path(__file__).with_name("nova_client.py"))
+nova = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(nova)
+
+ASPECTS = ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "21:9"]
+MODELS = [
+    {"id": "wan2.2-i2v-a14b-uncensored-lightx2v", "display": "Wan 2.2 I2V A14B Uncensored + LightX2V 4-step (local)",
+     "speed": "~10-25 min incl. model swap", "strengths": "Image-to-video; text-to-video via Qwen Image first frame",
+     "price": "local", "modalities": ["text", "image"]},
+    {"id": "wan2.2-i2v-a14b-uncensored-base", "display": "Wan 2.2 I2V A14B Uncensored, 40 steps CFG (local)",
+     "speed": "1-2 h", "strengths": "No speed adapter", "price": "local", "modalities": ["text", "image"]},
+]
+
+
+class NovaLocalVideoProvider(VideoGenProvider):
+    @property
+    def name(self) -> str:
+        return "nova-local"
+
+    @property
+    def display_name(self) -> str:
+        return "Nova local (Wan 2.2 I2V A14B Uncensored)"
+
+    def list_models(self) -> list[dict[str, Any]]:
+        return MODELS
+
+    def default_model(self) -> Optional[str]:
+        return MODELS[0]["id"]
+
+    def capabilities(self) -> dict[str, Any]:
+        return {"modalities": ["text", "image"], "aspect_ratios": ASPECTS, "resolutions": ["480p", "720p"],
+                "max_duration": 7, "min_duration": 1, "supports_audio": False, "supports_negative_prompt": True,
+                "supports_seed": True, "supports_upscale": False, "max_reference_images": 0}
+
+    def get_setup_schema(self) -> dict[str, Any]:
+        return {"name": self.display_name, "badge": "local", "env_vars": [],
+                "tag": "Runs on this PC through the Nova multimodal controller (Start-Nova-Multimodal.cmd)"}
+
+    def generate(self, prompt: str, *, model: Optional[str] = None, image_url: Optional[str] = None,
+                 reference_image_urls: Optional[list[str]] = None, duration: Optional[int] = None,
+                 aspect_ratio: str = "16:9", resolution: str = "480p", negative_prompt: Optional[str] = None,
+                 audio: Optional[bool] = None, seed: Optional[int] = None, **kwargs: Any) -> dict[str, Any]:
+        model = model or self.default_model()
+        aspect = aspect_ratio if aspect_ratio in ASPECTS else "16:9"
+        if not isinstance(prompt, str) or not prompt.strip():
+            return error_response(error="prompt is required", error_type="invalid_request", provider=self.name)
+        fps = 16
+        frames = 81 if not duration else max(5, min(int(duration) * fps, 112)) // 4 * 4 + 1
+        req = {"kind": "video" if image_url else "chain", "prompt": prompt.strip(),
+               "images": [image_url] if image_url else [], "aspect": aspect,
+               "resolution": "720p" if resolution in ("720p", "768p", "1080p") else "480p",
+               "frames": frames, "fps": fps, "negative": negative_prompt, "source": "hermes",
+               "quality": "full" if str(model).endswith("-base") else "turbo"}
+        if seed is not None:
+            req["seed"] = seed
+        try:
+            job = nova.run(req)
+        except nova.NovaError as error:
+            return error_response(error=str(error), error_type=error.kind, provider=self.name, model=model,
+                                  prompt=prompt, aspect_ratio=aspect)
+        if job["status"] != "done" or not job.get("outputs"):
+            return error_response(error=job.get("error") or f"job {job['id']} {job['status']}",
+                                  error_type="cancelled" if job["status"] == "cancelled" else "job_failed",
+                                  provider=self.name, model=model, prompt=prompt, aspect_ratio=aspect)
+        return success_response(
+            video=job["outputs"][0], model=model, prompt=prompt, modality="image" if image_url else "text",
+            aspect_ratio=aspect, duration=round(job.get("frames", 81) / fps), provider=self.name,
+            extra={"media_id": (job.get("media") or [None])[0], "first_frame_media_id": job.get("frame"),
+                   "job_id": job["id"], "seed": job.get("seed"), "seconds": job.get("seconds"),
+                   "scene_prompt": job.get("frame_prompt"), "motion_prompt": job.get("motion_prompt"),
+                   "text_model_restored": job.get("text_restored")})
+
+
+def register(ctx) -> None:
+    ctx.register_video_gen_provider(NovaLocalVideoProvider())

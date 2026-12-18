@@ -1,0 +1,3 @@
+part = box(0.03, 0.03, 0.02, z0=0)
+  | shell(0.0003, open_top=true)
+  | mat("pla_purple", color=(0.6, 0.2, 0.8))

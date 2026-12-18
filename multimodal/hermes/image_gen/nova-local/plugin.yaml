@@ -1,0 +1,5 @@
+name: nova-local
+version: 1.0.0
+description: "Local image generation and editing on this PC: Qwen Image 2.1 Uncensored Omni through the Nova multimodal controller (swaps Qwen4 out and back automatically). Also adds the nova_media tool."
+author: Nova
+kind: backend

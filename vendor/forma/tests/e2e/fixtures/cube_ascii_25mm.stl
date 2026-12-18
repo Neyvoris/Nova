@@ -1,0 +1,86 @@
+solid cube_25mm
+  facet normal 0.000000 0.000000 -1.000000
+    outer loop
+      vertex -12.500000 -12.500000 0.000000
+      vertex -12.500000 12.500000 0.000000
+      vertex 12.500000 12.500000 0.000000
+    endloop
+  endfacet
+  facet normal 0.000000 0.000000 -1.000000
+    outer loop
+      vertex -12.500000 -12.500000 0.000000
+      vertex 12.500000 12.500000 0.000000
+      vertex 12.500000 -12.500000 0.000000
+    endloop
+  endfacet
+  facet normal 0.000000 0.000000 1.000000
+    outer loop
+      vertex -12.500000 -12.500000 25.000000
+      vertex 12.500000 -12.500000 25.000000
+      vertex 12.500000 12.500000 25.000000
+    endloop
+  endfacet
+  facet normal 0.000000 0.000000 1.000000
+    outer loop
+      vertex -12.500000 -12.500000 25.000000
+      vertex 12.500000 12.500000 25.000000
+      vertex -12.500000 12.500000 25.000000
+    endloop
+  endfacet
+  facet normal 0.000000 -1.000000 0.000000
+    outer loop
+      vertex -12.500000 -12.500000 0.000000
+      vertex 12.500000 -12.500000 0.000000
+      vertex 12.500000 -12.500000 25.000000
+    endloop
+  endfacet
+  facet normal 0.000000 -1.000000 0.000000
+    outer loop
+      vertex -12.500000 -12.500000 0.000000
+      vertex 12.500000 -12.500000 25.000000
+      vertex -12.500000 -12.500000 25.000000
+    endloop
+  endfacet
+  facet normal 0.000000 1.000000 0.000000
+    outer loop
+      vertex -12.500000 12.500000 0.000000
+      vertex -12.500000 12.500000 25.000000
+      vertex 12.500000 12.500000 25.000000
+    endloop
+  endfacet
+  facet normal 0.000000 1.000000 0.000000
+    outer loop
+      vertex -12.500000 12.500000 0.000000
+      vertex 12.500000 12.500000 25.000000
+      vertex 12.500000 12.500000 0.000000
+    endloop
+  endfacet
+  facet normal -1.000000 0.000000 0.000000
+    outer loop
+      vertex -12.500000 -12.500000 0.000000
+      vertex -12.500000 -12.500000 25.000000
+      vertex -12.500000 12.500000 25.000000
+    endloop
+  endfacet
+  facet normal -1.000000 0.000000 0.000000
+    outer loop
+      vertex -12.500000 -12.500000 0.000000
+      vertex -12.500000 12.500000 25.000000
+      vertex -12.500000 12.500000 0.000000
+    endloop
+  endfacet
+  facet normal 1.000000 0.000000 0.000000
+    outer loop
+      vertex 12.500000 -12.500000 0.000000
+      vertex 12.500000 12.500000 0.000000
+      vertex 12.500000 12.500000 25.000000
+    endloop
+  endfacet
+  facet normal 1.000000 0.000000 0.000000
+    outer loop
+      vertex 12.500000 -12.500000 0.000000
+      vertex 12.500000 12.500000 25.000000
+      vertex 12.500000 -12.500000 25.000000
+    endloop
+  endfacet
+endsolid cube_25mm

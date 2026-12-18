@@ -1,0 +1,65 @@
+# This PC's settings (written by Install-Nova.cmd)
+/nova.config.json
+
+# Build output
+/target/
+**/*.rs.bk
+*.pdb
+*.obj
+*.lib
+*.exp
+*.ilk
+*.exe
+*.dll
+
+# Models and weights: never commit (users supply their own)
+/models/
+*.gguf
+*.part
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# Runtime data: outputs, chat history, saved states, logs, caches
+/outputs/
+/chat/media/
+/chat/states/
+/chat/logs/
+/chat/tokenizer.json
+/chat/NOVA_OFF*
+/chat/*.log
+/monitor/runs/
+/monitor/scratch/
+/monitor/*.log
+/bench/data/
+/bench/**/runs/
+/bench/**/*.log
+/bench/**/last-test-result.txt
+/.omni-cache/
+*.log
+*.jsonl
+*.pid
+*.rgb
+*.state
+__pycache__/
+*.pyc
+
+# Local backups and editor files
+backup-*/
+*.bak
+*.pre-*
+*.before-*
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# Never commit secrets
+.env
+*.key
+*.pem
+*token*.txt

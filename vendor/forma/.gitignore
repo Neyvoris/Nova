@@ -1,0 +1,28 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+*.ar_bak
+*.bak
+
+# Python / OS / Editor
+__pycache__/
+*.py[cod]
+.DS_Store
+.env
+.env.*
+
+# Ephemeral benchmark scratch
+bench/kernel_selfcheck/
+bench/ref_complex/
+bench/results/complex_abc/meshes/
+
+# npm secrets & packed tarballs
+.npmrc
+*.tgz
+node_modules/
+
+# Local working research, audit, and roadmap notes
+notes/
+
+# Local experimental workspace (independent Cargo workspace & git repo)
+caulker/

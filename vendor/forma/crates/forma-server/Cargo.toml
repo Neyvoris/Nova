@@ -1,0 +1,19 @@
+[package]
+name = "forma-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-dependency headless multi-threaded HTTP microservice for Forma 3D synthesis & runtime asset processing"
+
+[[bin]]
+name = "forma-server"
+path = "src/main.rs"
+
+[dependencies]
+forma-core = { path = "../forma-core" }
+forma-lang = { path = "../forma-lang" }
+serde_json = "1"
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+{
+  "$comment": "Example only. Install-Nova.cmd writes the real nova.config.json for your PC (it is git-ignored).",
+  "models_dir": "D:\\Models",
+  "text_model": "D:\\Models\\Qwen4-35B-A3B-Uncensored\\Qwen4-35B-A3B-Uncensored-Q8_0.gguf",
+  "dflash_model": "D:\\Models\\Qwen4-35B-A3B-Dflash2\\model.safetensors",
+  "image_model": "D:\\Models\\Qwen-Image-2.1-Uncensored-Omni-BF16",
+  "video_model": "D:\\Models\\Wan2.2-I2V-A14B-Uncensored",
+  "python": "C:\\Users\\<you>\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
+  "uv": "C:\\Users\\<you>\\.local\\bin\\uv.exe",
+  "engine_dir": "C:\\Nova\\target\\engine",
+  "cuda_path": "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.1",
+  "cuda_arch": "sm_89",
+  "nvcc_flags": "",
+  "vcvars": "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat",
+  "vcvars_ver": "14.32"
+}

@@ -1,0 +1,90 @@
+name: Release Static Linux Binaries & Sandbox Kit
+
+on:
+  release:
+    types: [published]
+  push:
+    tags:
+      - "server-v*"
+  workflow_dispatch:
+
+jobs:
+  build-static:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            arch: x86_64
+            extra_rustflags: ""
+          - target: aarch64-unknown-linux-musl
+            arch: aarch64
+            extra_rustflags: "-C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl & zip tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools zip
+
+      - name: Build static forma CLI & forma-server (${{ matrix.target }})
+        env:
+          RUSTFLAGS: "--remap-path-prefix=/home/runner=/home -C target-feature=+crt-static ${{ matrix.extra_rustflags }}"
+        run: |
+          cargo build --locked --profile static-release --target ${{ matrix.target }} -p forma-cli -p forma-server
+          out="target/${{ matrix.target }}/static-release"
+          ls -lh "$out/forma" "$out/forma-server"
+          file "$out/forma" "$out/forma-server"
+
+          tar -czf "forma-linux-${{ matrix.arch }}-musl.tar.gz" -C "$out" forma
+          tar -czf "forma-server-linux-${{ matrix.arch }}-musl.tar.gz" -C "$out" forma-server
+
+          # Single-file offline sandbox kit (ChatGPT VM, AWS Lambda Python, air-gapped containers)
+          mkdir -p dist/sandbox
+          cp "$out/forma" dist/sandbox/forma
+          cp sandbox/forma.py dist/sandbox/forma.py
+          cp SKILL.md dist/sandbox/SKILL.md
+          chmod +x dist/sandbox/forma
+          (cd dist/sandbox && zip -9 "../../forma-sandbox-linux-${{ matrix.arch }}.zip" forma forma.py SKILL.md)
+
+      - name: Smoke test x86_64 static binary & offline sandbox kit
+        if: matrix.arch == 'x86_64'
+        run: |
+          out="target/${{ matrix.target }}/static-release"
+          ldd "$out/forma" 2>&1 | grep -qiE "not a dynamic executable|statically linked"
+          ldd "$out/forma-server" 2>&1 | grep -qiE "not a dynamic executable|statically linked"
+          printf 'flange = box(4,2,0.4) | cut(cyl(0.5,1))\n' | "$out/forma" eval --strict --out /tmp/ci_flange.glb --render /tmp/ci_flange.png
+          python3 - <<'PY'
+          import sys, zipfile
+          zipfile.ZipFile("forma-sandbox-linux-x86_64.zip").extractall("/tmp/ci_sandbox")
+          sys.path.insert(0, "/tmp/ci_sandbox")
+          import forma
+          obs = forma.eval_pipe("flange = box(4,2,0.4) | cut(cyl(0.5,1))", strict=True)
+          assert "WT=ok" in obs and "NM=0" in obs, obs
+          assert len(forma.export_mesh("a = box(1,1,1)", "glb")) > 200
+          assert forma.render_png("a = box(1,1,1)", 128)[:2] == b"\x89P"
+          assert "<svg" in forma.draw_svg("a = box(1,1,1)")
+          print("OK sandbox zip verified")
+          PY
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: forma-static-linux-${{ matrix.arch }}
+          path: |
+            forma-linux-${{ matrix.arch }}-musl.tar.gz
+            forma-server-linux-${{ matrix.arch }}-musl.tar.gz
+            forma-sandbox-linux-*.zip
+
+      - name: Attach static binaries to GitHub Release
+        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/server-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            forma-linux-${{ matrix.arch }}-musl.tar.gz
+            forma-server-linux-${{ matrix.arch }}-musl.tar.gz
+            forma-sandbox-linux-*.zip

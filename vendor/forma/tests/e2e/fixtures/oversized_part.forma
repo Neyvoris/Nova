@@ -1,0 +1,2 @@
+part = box(0.40, 0.40, 0.40, z0=0)
+  | mat("pla_orange", color=(0.9, 0.45, 0.1))
