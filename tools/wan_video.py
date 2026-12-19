@@ -37,6 +37,12 @@ allocator cap (wan_vram.py), the exact sequence-chunked transformer block (wan_b
 explicit attention selection (wan_attention.py), really streamed umT5 + prompt cache
 (wan_text.py), early VAE release, telemetry/heartbeat (wan_telemetry.py) and an optional
 custom weight streamer (wan_stream.py). --engine baseline restores the pre-V1 block path.
+
+Round V11-V15 (2026-12-19): --speed-profile quality|balanced|turbo-fp8|auto (wan_profiles.py,
+default quality = unchanged behaviour), automatic fallbacks, adaptive GPU residency
+(wan_residency.py), FP8 GEMM counters + kernel audit (wan_fp8.py), VAE tiling/precision/progress
+(wan_vae.py), auto performance controller + measured history (wan_autotune.py), live ETA with an
+error band, and the expert-release fix (the high-noise expert used to stay in RAM until the end).
 """
 from __future__ import annotations
 
@@ -208,42 +214,84 @@ def make_base_scheduler(support: Path, shift: float):
 FP8_STATS = {"on": False, "calls": 0, "bytes": 0}   # counted only with --profile detailed
 
 
-def set_fp8_matmul(enabled: bool) -> None:
+def set_fp8_matmul(enabled: bool, device=None, audit: bool = False) -> str:
     """Default: dequantize each FP8 weight to BF16 just before its matmul (exact
     checkpoint values, BF16 compute). With enabled=True the activations are also
-    cast to FP8 and the matmul runs on FP8 tensor cores (faster, slightly lossy)."""
-    import torch.nn.functional as F
-    from diffusers.quantizers.comfy.utils import ComfyLinear
+    cast to FP8 and the matmul runs on FP8 tensor cores (faster, slightly lossy).
+    Round V13: the dispatch lives in wan_fp8.py and counts real FP8 GEMMs, BF16 fallbacks and
+    their reasons. Returns the effective mode (fp8 | bf16 | bf16-fallback)."""
+    import wan_fp8
 
-    if not hasattr(ComfyLinear, "_wan_original_forward"):
-        ComfyLinear._wan_original_forward = ComfyLinear.forward
+    return wan_fp8.install("fp8" if enabled else "bf16", device=device, count_bytes=FP8_STATS["on"],
+                           audit=audit, log=log)
 
-    def bf16_forward(self, inputs):
-        weight = self.weight
-        w = weight.dequantize().to(weight.dtype)
-        if FP8_STATS["on"]:
-            FP8_STATS["calls"] += 1
-            FP8_STATS["bytes"] += w.numel() * w.element_size()
-        return F.linear(inputs.to(weight.dtype), w, self.bias)
 
-    def fp8_forward(self, inputs):
-        # diffusers' group offloading rebuilds the weight wrapper through __tensor_unflatten__, which drops the
-        # Comfy-specific attributes ComfyLinear reads (pre_quant_scale, input_scale, comfy_quant). The checkpoint
-        # has none of them (plain per-tensor FP8), so restoring the defaults is exact.
-        weight = self.weight
-        if not hasattr(weight, "pre_quant_scale"):
-            weight.pre_quant_scale = None
-            weight.input_scale = None
-            weight.comfy_quant = {}
-        return ComfyLinear._wan_original_forward(self, inputs)
+def _nbytes(t) -> int:
+    try:
+        from wan_stream import _leaves
 
-    ComfyLinear.forward = fp8_forward if enabled else bf16_forward
+        return sum(leaf.numel() * leaf.element_size() for leaf in _leaves(t)[0])
+    except Exception:
+        return 0
+
+
+def release_expert(model, mode: str = "gc") -> dict:
+    """Free one expert. legacy: close streamer only (pre-V11). gc: same + a full gc pass.
+    eager: also drop every parameter/buffer of the module tree, the diffusers hooks that keep CPU
+    copies and the chunked-block method cycles, so the ~15 GB of CPU weights are returned at the
+    swap even while diffusers' loop still holds a reference to the (now empty) module.
+
+    Found 2026-12-19 in the 832x480x49 logs: RAM stayed at 26.6 GB after "freeing high-noise expert"
+    and climbed to 31.3-31.6 of 31.8 GB while the low expert paged in; it dropped only after the last
+    step. The pipeline's local `current_model` keeps the high expert alive until step 3 begins, and
+    the module graph has reference cycles (block.forward bound methods, diffusers hook registries),
+    so plain reference counting never frees it; no full gc ran until the end."""
+    import torch
+
+    rec = {"mode": mode}
+    streamer = getattr(model, "_nova_streamer", None)
+    if streamer is not None:
+        try:
+            rec["streamer"] = streamer.stats()
+        except Exception:
+            pass
+        streamer.close()
+        model._nova_streamer = None
+    if mode == "eager":
+        try:
+            import wan_blocks
+
+            wan_blocks.uninstall(model)
+        except Exception:
+            pass
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            torch.cuda.synchronize()
+        freed = 0
+        for m in model.modules():
+            for store in (m._parameters, m._buffers):
+                for name, t in list(store.items()):
+                    if t is None:
+                        continue
+                    freed += _nbytes(t)
+                    store[name] = None
+            reg = m.__dict__.pop("_diffusers_hook", None)
+            if reg is not None:
+                for attr in ("hooks", "_hook_order"):
+                    obj = getattr(reg, attr, None)
+                    if hasattr(obj, "clear"):
+                        obj.clear()
+            m.__dict__.pop("forward", None)
+            m._forward_hooks.clear()
+            m._forward_pre_hooks.clear()
+        rec["released_bytes"] = freed
+        rec["released_gib"] = round(freed / 2**30, 2)
+    return rec
 
 
 def load_expert(path: Path, support: Path, subfolder: str, lora: Path | None, lora_strength: float,
                 onload, blocks_per_group: int, pin_all: bool, blocks_cfg=None, weight_stream: str = "diffusers",
                 stream_slots: int = 2, resident_blocks: int = 0, telemetry=None, step_cache: str | None = None,
-                cancelled=None):
+                cancelled=None, fallbacks: list | None = None):
     """Load one FP8 expert from its original file and attach block streaming.
 
     blocks_cfg (wan_blocks.BlockConfig): install the exact chunked block forward BEFORE any hook.
@@ -293,14 +341,31 @@ def load_expert(path: Path, support: Path, subfolder: str, lora: Path | None, lo
 
         wan_blocks.install_telemetry_only(model, telemetry, cancelled)
     model._nova_streamer = None
-    if weight_stream == "custom" and onload.type == "cuda":
+    use_custom = weight_stream == "custom" and onload.type == "cuda"
+    if weight_stream == "custom" and onload.type != "cuda" and fallbacks is not None:
+        fallbacks.append({"what": "weight_stream", "from": "custom", "to": "diffusers", "why": "no CUDA device"})
+    if use_custom:
         from wan_stream import BlockStreamer, move_module_tensors
 
-        move_module_tensors(model, onload, recurse_skip=("blocks",))
-        model._nova_streamer = BlockStreamer(model.blocks, onload, slots=stream_slots, resident=resident_blocks,
-                                             telemetry=telemetry, log=log, pin_staging=True)
-        mode = f"custom streamer, {stream_slots} slots, {resident_blocks} resident"
-    else:
+        try:
+            move_module_tensors(model, onload, recurse_skip=("blocks",))
+            model._nova_streamer = BlockStreamer(model.blocks, onload, slots=stream_slots, resident=resident_blocks,
+                                                 telemetry=telemetry, log=log, pin_staging=True)
+            mode = f"custom streamer, {stream_slots} slots, {model._nova_streamer.resident} resident"
+        except (RuntimeError, ValueError) as error:       # e.g. OOM for arenas, pinned memory refused
+            log(f"Custom weight streamer could not start ({type(error).__name__}: {error}); "
+                "falling back to diffusers block streaming")
+            if fallbacks is not None:
+                fallbacks.append({"what": "weight_stream", "from": "custom", "to": "diffusers",
+                                  "why": f"{type(error).__name__}: {str(error)[:200]}"})
+            if model._nova_streamer is not None:
+                model._nova_streamer.close()
+            model._nova_streamer = None
+            move_module_tensors(model, torch.device("cpu"))
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            use_custom = False
+    if not use_custom:
         apply_group_offloading(
             model, onload_device=onload, offload_device=torch.device("cpu"), offload_type="block_level",
             num_blocks_per_group=blocks_per_group, use_stream=True, non_blocking=True,
@@ -443,15 +508,108 @@ def generate(args, paths: dict | None = None, hooks: dict | None = None) -> Path
 
     try:
         result = _generate(args, paths or {}, hooks, tel, stage, cancelled, optimized, out)
-        tel.finish(True, meta=_meta(args))
+        summary = tel.finish(True, meta=_meta(args))
+        _record_history(args, out, summary, ok=True)
         return result
     except BaseException as error:
-        tel.finish(False, error=f"{type(error).__name__}: {error}", meta=_meta(args))
+        summary = tel.finish(False, error=f"{type(error).__name__}: {error}", meta=_meta(args))
+        if not isinstance(error, (Cancelled, KeyboardInterrupt)):
+            _record_history(args, out, summary, ok=False, error=f"{type(error).__name__}: {error}")
         raise
 
 
 def _meta(args) -> dict:
-    return {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items() if k != "prompt"}
+    return {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()
+            if k != "prompt" and not k.startswith("_")}
+
+
+def _record_history(args, out: Path, summary: dict | None, ok: bool, error: str | None = None) -> None:
+    """Round V15: append one MEASURED record to outputs\\wan\\perf-history.jsonl (never fails a job)."""
+    if getattr(args, "history", "on") != "on":
+        return
+    try:
+        import wan_autotune
+
+        meta_p = out.with_suffix(".json")
+        meta = json.loads(meta_p.read_text(encoding="utf-8")) if ok and meta_p.is_file() else _meta(args)
+        meta["ok"] = ok
+        if summary:
+            meta.setdefault("stage_seconds", {k: v.get("host_s") for k, v in (summary.get("stages") or {}).items()})
+            meta["peak_rss_gb"] = (summary.get("peaks") or {}).get("rss_gb", meta.get("peak_rss_gb"))
+            blocks = summary.get("blocks") or {}
+            if blocks.get("bubble_ms"):
+                meta["bubble_ms_mean"] = blocks["bubble_ms"].get("mean")
+            if blocks.get("gpu_ms"):
+                meta["block_ms_mean"] = blocks["gpu_ms"].get("mean")
+        rec = wan_autotune.from_meta(meta, source="run")
+        rec["job"] = out.stem
+        if error:
+            rec["error"] = error[:300]
+        wan_autotune.append(rec)
+    except Exception as exc:
+        log(f"Performance history not updated ({type(exc).__name__}: {exc})")
+
+
+class _Eta:
+    """Round V15: live remaining-time estimate with an error band (seconds), from MEASURED parts of
+    this run (step times, VAE encode time, expert load time) plus history where available."""
+
+    def __init__(self, t_start: float, steps: int, prior: dict | None = None):
+        self.t_start = t_start
+        self.steps = steps
+        self.prior = prior or {}
+        self.encode_s = None
+        self.load_s = None
+        self.decode_hist = self.prior.get("vae_decode_s")
+
+    def decode_estimate(self) -> tuple[float, float]:
+        # measured 2026-12-18/19: decode/encode = 1.78 (832x480x49) and 1.63 (720p 81) -> 1.7 +/- 15 %
+        if self.decode_hist:
+            return self.decode_hist, 0.1 * self.decode_hist
+        if self.encode_s:
+            d = 1.7 * self.encode_s
+            return d, 0.15 * d
+        return 0.0, 0.0
+
+    def after_step(self, step_times: list[float], done: int, switched: bool, boundary_step: int | None) -> dict:
+        import statistics
+
+        now = time.perf_counter()
+        rest_steps = max(self.steps - done, 0)
+        recent = step_times[-2:] if len(step_times) >= 2 else step_times
+        per = statistics.fmean(recent) if recent else 0.0
+        sd = statistics.pstdev(step_times) if len(step_times) > 1 else 0.15 * per
+        swap = (self.load_s or 0.0) if (not switched and boundary_step is not None and done < boundary_step) else 0.0
+        dec, dec_err = self.decode_estimate()
+        rest = per * rest_steps + swap + dec + 2.0
+        err = ((sd * rest_steps) ** 2 + dec_err ** 2 + (0.3 * swap) ** 2 + (0.05 * per * rest_steps) ** 2) ** 0.5
+        el = now - self.t_start
+        return {"eta_s": round(rest, 1), "eta_err_s": round(err, 1),
+                "progress_pct": round(100 * el / max(el + rest, 1e-6), 1), "elapsed_s": round(el, 1),
+                "eta_basis": "measured steps of this run" + (" + VAE decode from encode time" if dec else "")}
+
+
+def _gpu_info(device) -> dict:
+    import torch
+
+    if device.type != "cuda":
+        return {}
+    try:
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        p = torch.cuda.get_device_properties(idx)
+        return {"gpu": p.name, "gpu_cc": list(torch.cuda.get_device_capability(idx)),
+                "gpu_total_gb": round(p.total_memory / 2**30, 2)}
+    except Exception:
+        return {}
+
+
+def _ram_avail_gb() -> float | None:
+    try:
+        import psutil
+
+        return psutil.virtual_memory().available / 2**30
+    except Exception:
+        return None
 
 
 def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
@@ -460,6 +618,9 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
     from diffusers import AutoencoderKLWan, WanImageToVideoPipeline
     from PIL import Image
 
+    import wan_fp8
+    import wan_profiles
+    import wan_vae
     import wan_vram
 
     support = Path(paths.get("support", SUPPORT))
@@ -467,31 +628,96 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
     lora_high = Path(paths.get("lora_high", LORA_HIGH)) if args.lightx2v else None
     lora_low = Path(paths.get("lora_low", LORA_LOW)) if args.lightx2v else None
     t_start = time.perf_counter()
+    explicit = getattr(args, "_explicit", set())
+    fallbacks: list[dict] = []
+    resolved: dict = {}
+    records: dict = {"expert_release": [], "residency": [], "vae": []}
 
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA unavailable. Check PyTorch and the NVIDIA driver.")
+    cuda = device.type == "cuda"
     torch.manual_seed(args.seed)
-    set_fp8_matmul(args.fp8_matmul)
     width, height = snap(args.width), snap(args.height)
     frames = ((args.frames - 1) // 4) * 4 + 1  # Wan needs 4k+1 frames
     with tel.stage("image_preprocess", gpu=False):
         image = fit_image(Image.open(args.image), width, height)
-    log(f"{width}x{height}, {frames} frames, seed {args.seed}, engine {args.engine}, "
+    log(f"{width}x{height}, {frames} frames, seed {args.seed}, engine {args.engine}, profile {args.speed_profile}, "
         f"{'LightX2V ' + str(args.steps) + ' steps' if args.lightx2v else 'base ' + str(args.steps) + ' steps'}")
+    gpu = _gpu_info(device)
 
     # 0. VRAM budget, hard cap and preflight (no model loaded yet)
     budget = None
     plan_ = None
-    if device.type == "cuda":
+    gov = None
+    if cuda:
         gov = wan_vram.VramGovernor(cap_gb=args.vram_cap, margin_gb=args.vram_margin, hard_cap=args.hard_cap,
                                     log=log)
         budget = gov.setup(device)
-        chunk = None if not optimized else ("auto" if args.chunk == "auto" else
+
+    # V15: auto performance controller (explicit flags win; exact unless --quality-pref says otherwise)
+    autotune_rec = None
+    history = []
+    if args.speed_profile == "auto" and optimized:
+        import wan_attention
+        import wan_autotune
+
+        history = wan_autotune.load() if args.history == "on" else []
+        caps = wan_attention.probe(device) if cuda else {}
+        autotune_rec = wan_autotune.recommend(width, height, frames, args.steps, args.quality_pref,
+                                              budget_gb=budget, ram_avail_gb=_ram_avail_gb(),
+                                              cc=tuple(gpu["gpu_cc"]) if gpu.get("gpu_cc") else None, caps=caps,
+                                              history=history, cuda=cuda)
+        wan_autotune.apply_to_args(args, autotune_rec, explicit, log)
+    elif args.history == "on" and optimized:
+        try:
+            import wan_autotune
+
+            history = wan_autotune.load()
+        except Exception:
+            history = []
+
+    # V13: matmul precision (counts real FP8 GEMMs and every BF16 fallback with its reason)
+    fp8_mode = set_fp8_matmul(args.fp8_matmul, device=device if cuda else None, audit=args.fp8_audit)
+    resolved["fp8_matmul"] = fp8_mode == "fp8"
+    if args.fp8_matmul and fp8_mode != "fp8":
+        fallbacks.append({"what": "fp8_matmul", "from": "fp8", "to": "bf16", "why": fp8_mode})
+
+    # chunk + residency plan
+    weight_stream = args.weight_stream if optimized else "diffusers"
+    resident = 0
+    slots = args.stream_slots
+    if args.triple_buffer:
+        slots = max(slots, 3)
+    if cuda:
+        chunk = None if not optimized else ("auto" if args.chunk in ("auto", "auto-max") else
                                             (None if args.chunk in ("off", "0") else int(args.chunk)))
+        cand = ((49152, 32768, 24576) if args.chunk == "auto-max" else ()) + (16384, 12288, 8192, 6144, 4096,
+                                                                              3072, 2048, 1024)
         plan_ = wan_vram.plan(width, height, frames, budget, chunk=chunk if optimized else None,
-                              inplace=not args.step_cache, stream_slots=args.stream_slots,
-                              resident_blocks=args.resident_blocks)
+                              inplace=not args.step_cache, stream_slots=slots, resident_blocks=0, candidates=cand)
+        if weight_stream == "custom" and optimized and args.residency != "off":
+            import wan_residency
+
+            block_gb = (wan_vram.BLOCK_BYTES_FP8 + wan_vram.LORA_BLOCK_BYTES) / 2**30
+            if str(args.resident_blocks) == "auto":
+                rp = wan_residency.plan_residency(budget, block_gb, 40,
+                                                  activation_gb=1.3 * max(plan_.est_peak_gb - plan_.weights_gb, 0.25),
+                                                  slots=slots, triple_buffer=args.triple_buffer)
+                resident, slots = rp.resident, rp.slots
+                records["residency"].append({"plan": rp.as_dict()})
+                log(f"Residency plan: {rp.resident} resident block(s), {rp.slots} slots, prefetch {rp.prefetch} "
+                    f"(spare {rp.spare_gb} GiB; ESTIMATE{'; ' + '; '.join(rp.reasons) if rp.reasons else ''})")
+            else:
+                resident = int(args.resident_blocks)
+            plan_ = wan_vram.plan(width, height, frames, budget, chunk=plan_.chunk, inplace=not args.step_cache,
+                                  stream_slots=slots, resident_blocks=resident, candidates=cand)
+            if not plan_.fits and resident:
+                log(f"Residency: {resident} resident blocks do not fit the plan; using 0")
+                resident = 0
+                plan_ = wan_vram.plan(width, height, frames, budget, chunk=chunk if optimized else None,
+                                      inplace=not args.step_cache, stream_slots=slots, resident_blocks=0,
+                                      candidates=cand)
         tel.write({"type": "vram_plan", **plan_.as_dict()})
         log(f"VRAM plan: {plan_.tokens} tokens, chunk {plan_.chunk}, est. peak {plan_.est_peak_gb} GiB "
             f"(stock block ~{plan_.baseline_peak_gb} GiB), budget {budget:.2f} GiB (estimates, not measurements)")
@@ -504,6 +730,8 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
                 f"baseline engine at {width}x{height}x{frames} needs ~{plan_.baseline_peak_gb} GiB > budget "
                 f"{budget:.2f} GiB; this is the configuration that oversubscribed VRAM in job 1218-102400-e7f3. "
                 "Use --engine optimized, or --force to try anyway (the hard cap turns it into an OOM error).")
+    resolved.update(weight_stream=weight_stream, stream_slots=slots, resident_blocks=resident,
+                    chunk=plan_.chunk if plan_ else None)
 
     blocks_cfg = None
     attention = None
@@ -511,12 +739,32 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
         import wan_attention
         import wan_blocks
 
-        attention = wan_attention.Attention(args.attention, args.allow_approximate, log=log)
-        if device.type == "cuda":
+        attention = wan_attention.Attention(args.attention, args.allow_approximate, log=log,
+                                            fallback=args.attention_fallback)
+        if cuda:
             attention.setup(device)
+        if attention.stats.get("setup_fallback"):
+            fallbacks.append({"what": "attention", "from": args.attention, "to": attention.mode,
+                              "why": attention.stats["setup_fallback"]})
+        resolved["attention"] = attention.resolved
         blocks_cfg = wan_blocks.BlockConfig(chunk=plan_.chunk if plan_ else None, inplace=not args.step_cache,
                                             rope_precision=args.rope_precision, attention=attention,
                                             telemetry=tel, cancelled=cancelled)
+    optimizations = wan_profiles.active_optimizations(args, resolved)
+    tel.progress(profile=args.speed_profile, optimizations=optimizations,
+                 approximate=bool(resolved.get("fp8_matmul") or args.attention == "sage" or args.vae_dtype != "fp32"))
+    log("Active: " + "; ".join(optimizations))
+    eta = None
+    if args.history == "on" and optimized:
+        try:
+            import wan_autotune
+
+            est = wan_autotune.estimate_time(width, height, frames, args.steps, history)
+            if est.get("seconds"):
+                tel.progress(eta_s=est["seconds"], eta_err_s=est["err_s"], eta_basis=est["basis"], progress_pct=0.0)
+                log(f"Time estimate: {est['seconds'] / 60:.1f} +/- {est['err_s'] / 60:.1f} min ({est['basis']})")
+        except Exception as error:
+            log(f"Time estimate unavailable ({error})")
 
     # 1. text
     stage("text_encoder", "umT5-XXL")
@@ -525,17 +773,20 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
         pos, neg = _encode_text(args, support, device, cfg, paths, tel)
 
     # 2. schedule and boundary
+    boundary_step = None
     if args.lightx2v:
         sigmas = comfy_beta_sigmas(args.steps, args.shift)
         scheduler = make_turbo_scheduler(sigmas)
         steps = len(sigmas)
         switch = min(max(args.switch_step, 1), steps)
+        boundary_step = switch
         ts = [s * 1000 for s in sigmas]
         boundary = (ts[switch - 1] + ts[switch]) / 2000 if switch < steps else 0.0
         log(f"Sigmas {[round(s, 4) for s in sigmas]}: high expert steps 1-{switch}, low expert steps {switch + 1}-{steps}")
     else:
         scheduler = make_base_scheduler(support, args.shift)
         steps, boundary = args.steps, args.boundary
+    eta = _Eta(t_start, steps)
 
     stage("load_high", high_path.name)
     # 3. VAE (encodes the conditioning video on the GPU, then is parked in RAM)
@@ -543,18 +794,47 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
         vae = paths.get("vae") or AutoencoderKLWan.from_pretrained(str(support), subfolder="vae",
                                                                     torch_dtype=torch.float32)
         vae.enable_tiling()
+        if args.vae_dtype != "fp32" or args.vae_channels_last:
+            wan_vae.set_dtype(vae, args.vae_dtype, args.vae_channels_last)
         vae.to(device)
-    vstate = {"parked": False}
-    if optimized and args.vae_release == "early":
-        original_encode = vae.encode
+    vae_progress = wan_vae.Progress(vae, report=(lambda kind, d, t, e: hooks["vae_progress"](kind, d, t, e))
+                                    if hooks.get("vae_progress") else None, tel=tel)
 
+    def vae_budget():
+        if not cuda or budget is None:
+            return 4.0
+        return max(budget - torch.cuda.memory_allocated(device) / 2**30 - 0.5, 1.0)
+
+    vstate = {"parked": False}
+    original_encode = vae.encode
+
+    def encode_adaptive(*a, **k):
+        def run():
+            return original_encode(*a, **k)
+
+        res, rec = wan_vae.run_adaptive(vae, run, width, height, frames, "encode", args.vae_tiling, vae_budget(),
+                                        args.vae_dtype, vae_progress, log)
+        if args.vae_dtype != "fp32" and hasattr(res, "latent_dist") and not wan_vae.finite(res.latent_dist.mode()):
+            log(f"VAE encode in {args.vae_dtype} produced NaN/Inf; recomputing in FP32")
+            fallbacks.append({"what": "vae_encode", "from": args.vae_dtype, "to": "fp32", "why": "NaN/Inf"})
+            wan_vae.set_dtype(vae, "fp32")
+            a = tuple(x.float() if torch.is_tensor(x) else x for x in a)
+            res, rec2 = wan_vae.run_adaptive(vae, lambda: original_encode(*a, **k), width, height, frames, "encode",
+                                             args.vae_tiling, vae_budget(), "fp32", vae_progress, log)
+            rec["fp32_retry"] = rec2
+            wan_vae.set_dtype(vae, args.vae_dtype)
+        records["vae"].append(rec)
+        return res
+
+    if optimized and args.vae_release == "early":
         def encode_then_park(*a, **k):
-            with tel.stage("vae_encode"):
-                result = original_encode(*a, **k)
+            with tel.stage("vae_encode") as st:
+                result = encode_adaptive(*a, **k)
                 if result is not None and hasattr(result, "latent_dist"):
                     dist = result.latent_dist
                     dist.mode()                  # materialise on the GPU before the VAE leaves
-            if not vstate["parked"] and device.type == "cuda":
+            eta.encode_s = round(st.t1 - st.t0, 2) if st.t1 else None
+            if not vstate["parked"] and cuda:
                 vae.to("cpu")
                 torch.cuda.empty_cache()
                 vstate["parked"] = True
@@ -563,20 +843,23 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
 
         vae.encode = encode_then_park
     else:
-        original_encode = vae.encode
-
         def encode_timed(*a, **k):
-            with tel.stage("vae_encode"):
-                return original_encode(*a, **k)
+            with tel.stage("vae_encode") as st:
+                result = encode_adaptive(*a, **k) if optimized else original_encode(*a, **k)
+            eta.encode_s = round(st.t1 - st.t0, 2) if st.t1 else None
+            return result
 
         vae.encode = encode_timed
 
     common = dict(onload=device, blocks_per_group=args.blocks_per_group, pin_all=args.pin_all,
-                  blocks_cfg=blocks_cfg, weight_stream=args.weight_stream if optimized else "diffusers",
-                  stream_slots=args.stream_slots, resident_blocks=args.resident_blocks, telemetry=tel,
-                  step_cache=args.step_cache, cancelled=cancelled)
+                  blocks_cfg=blocks_cfg, weight_stream=weight_stream, stream_slots=slots, resident_blocks=resident,
+                  telemetry=tel, step_cache=args.step_cache, cancelled=cancelled, fallbacks=fallbacks)
+    t_load = time.perf_counter()
     with tel.stage("load_high", gpu=False):
         high = load_expert(high_path, support, "transformer", lora_high, args.lora_strength, **common)
+    eta.load_s = time.perf_counter() - t_load
+    if weight_stream == "custom" and getattr(high, "_nova_streamer", None) is None:
+        weight_stream = resolved["weight_stream"] = "diffusers"
     pipe = WanImageToVideoPipeline(tokenizer=None, text_encoder=None, vae=vae, scheduler=scheduler,
                                    transformer=high, transformer_2=None, image_encoder=None,
                                    image_processor=None, boundary_ratio=boundary)
@@ -587,13 +870,39 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
             return original_pre(*a, **k)
 
     pipe.video_processor.preprocess = preprocess_timed
+
+    def make_rebalancer(model):
+        st = getattr(model, "_nova_streamer", None)
+        if st is None or args.residency != "adaptive" or not cuda:
+            return None
+        import wan_residency
+
+        return wan_residency.Rebalancer(st, budget, log=log)
+
+    reb = {"r": make_rebalancer(high)}
     del high
-    state = {"switched": False, "t0": time.perf_counter(), "first_step": None, "open": False}
+    state = {"switched": False, "t0": time.perf_counter(), "first_step": None, "open": False, "gc_low": False,
+             "pre_peak": None}
     stage("denoise", "high-noise expert")
 
     def step_pre(module, args_, kwargs=None):
         if not state["open"]:
             i = len(state.setdefault("done", []))
+            if i == 0 and cuda:
+                # V12: measure the denoise peak without the VAE-encode peak (overall peak kept for the meta)
+                state["pre_peak"] = (torch.cuda.max_memory_allocated(device), torch.cuda.max_memory_reserved(device))
+                torch.cuda.reset_peak_memory_stats(device)
+            if state["switched"] and not state["gc_low"] and args.expert_release != "legacy":
+                # diffusers' loop has just re-pointed `current_model` to the low expert: whatever is left of the
+                # high expert is now unreachable except through reference cycles -> collect it before the low
+                # expert's weights page in (this is where RAM used to reach 31.3-31.6 of 31.8 GB).
+                state["gc_low"] = True
+                before = _ram_avail_gb()
+                t0 = time.perf_counter()
+                gc.collect()
+                after = _ram_avail_gb()
+                records["expert_release"].append({"when": "first low step", "gc_s": round(time.perf_counter() - t0, 2),
+                                                  "ram_avail_gain_gb": round((after or 0) - (before or 0), 2)})
             tel.step_begin(i + 1, steps, "low" if state["switched"] else "high")
             state["open"] = True
 
@@ -622,18 +931,41 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
             free()
             vstate["parked"] = True
         nxt = i + 1
-        if (not state["switched"] and nxt < len(p.scheduler.timesteps)
-                and float(p.scheduler.timesteps[nxt]) < boundary * 1000):
+        boundary_next = (not state["switched"] and nxt < len(p.scheduler.timesteps)
+                         and float(p.scheduler.timesteps[nxt]) < boundary * 1000)
+        if reb["r"] is not None and nxt < len(p.scheduler.timesteps) and not boundary_next:
+            try:
+                reb["r"].after_step()
+            except Exception as error:          # never fail a job because of an optimisation
+                log(f"Residency rebalance skipped ({type(error).__name__}: {error})")
+                reb["r"].enabled = False
+        e = eta.after_step([s["host_s"] for s in tel.step_times], nxt, state["switched"], boundary_step)
+        tel.progress(**e)
+        log(f"ETA {e['eta_s'] / 60:.1f} +/- {e['eta_err_s'] / 60:.1f} min ({e['progress_pct']} % done)")
+        if boundary_next:
             log("Boundary reached: freeing high-noise expert")
             stage("load_low", low_path.name)
             with tel.stage("swap_experts", gpu=False):
                 old = p.transformer
                 p.transformer = None
-                free(old)
+                if reb["r"] is not None:
+                    records["residency"].append({"expert": "high", "steps": list(reb["r"].history)})
+                reb["r"] = None
+                ram0 = _ram_avail_gb()
+                rel = release_expert(old, args.expert_release) if args.expert_release != "legacy" else None
+                if rel is None:
+                    free(old)
                 del old
                 free()
+                ram1 = _ram_avail_gb()
+                if rel is not None:
+                    rel["ram_avail_gain_gb"] = round((ram1 or 0) - (ram0 or 0), 2)
+                    records["expert_release"].append({"when": "boundary", **rel})
+                    log(f"High expert released ({args.expert_release}): RAM available +{rel['ram_avail_gain_gb']} GB"
+                        + (f", {rel.get('released_gib')} GiB of tensors dropped" if "released_gib" in rel else ""))
                 p.transformer_2 = load_expert(low_path, support, "transformer_2", lora_low, args.lora_strength,
                                               **common)
+                reb["r"] = make_rebalancer(p.transformer_2)
             watch(p.transformer_2)
             state["switched"] = True
             stage("denoise", "low-noise expert")
@@ -654,10 +986,21 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
     if not state["switched"] and boundary > 0:
         log("Warning: the low-noise expert was never used (boundary not reached)")
     log("Denoising done, freeing experts")
+    streamer_stats = {}
     with tel.stage("free_experts", gpu=False):
         old_high, old_low = pipe.transformer, pipe.transformer_2
         pipe.transformer = None
         pipe.transformer_2 = None
+        if reb["r"] is not None:
+            records["residency"].append({"expert": "low", "steps": list(reb["r"].history)})
+        for name, m in (("high", old_high), ("low", old_low)):
+            st = getattr(m, "_nova_streamer", None) if m is not None else None
+            if st is not None:
+                streamer_stats[name] = st.stats()
+        if args.expert_release == "eager":
+            for m in (old_high, old_low):
+                if m is not None:
+                    release_expert(m, "eager")
         free(old_high, old_low)
         del old_high, old_low
         free()
@@ -671,30 +1014,70 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
     with tel.stage("vae_decode"):
         vae.to(device)
         with torch.inference_mode():
-            latents = latents.to(device=device, dtype=vae.dtype)
-            mean = torch.tensor(vae.config.latents_mean).view(1, vae.config.z_dim, 1, 1, 1).to(latents)
-            std = torch.tensor(vae.config.latents_std).view(1, vae.config.z_dim, 1, 1, 1).to(latents)
-            video = vae.decode(latents * std + mean, return_dict=False)[0]
-            video = pipe.video_processor.postprocess_video(video, output_type="np")[0]
+            lat = latents.to(device=device, dtype=vae.dtype)
+            mean = torch.tensor(vae.config.latents_mean).view(1, vae.config.z_dim, 1, 1, 1).to(lat)
+            std = torch.tensor(vae.config.latents_std).view(1, vae.config.z_dim, 1, 1, 1).to(lat)
+            z = lat * std + mean
+
+            def run_decode():
+                return vae.decode(z, return_dict=False)[0]
+
+            if optimized:
+                video, rec = wan_vae.run_adaptive(vae, run_decode, width, height, frames, "decode", args.vae_tiling,
+                                                  vae_budget(), args.vae_dtype, vae_progress, log)
+                if args.vae_dtype != "fp32" and not wan_vae.finite(video):
+                    log(f"VAE decode in {args.vae_dtype} produced NaN/Inf; recomputing in FP32")
+                    fallbacks.append({"what": "vae_decode", "from": args.vae_dtype, "to": "fp32", "why": "NaN/Inf"})
+                    wan_vae.set_dtype(vae, "fp32")
+                    z = (latents.to(device=device, dtype=torch.float32) * std.float() + mean.float())
+                    video, rec2 = wan_vae.run_adaptive(vae, run_decode, width, height, frames, "decode",
+                                                       args.vae_tiling, vae_budget(), "fp32", vae_progress, log)
+                    rec["fp32_retry"] = rec2
+                records["vae"].append(rec)
+            else:
+                video = run_decode()
+            video = pipe.video_processor.postprocess_video(video.float(), output_type="np")[0]
         vae.to("cpu")
         free()
+    vae_progress.close()
     stage("encode_mp4", args.video_encoder)
+    tel.progress(eta_s=1.0, eta_err_s=1.0, progress_pct=99.0)
     with tel.stage("mp4_encode", gpu=False):
         used = save_video(video, out, args.fps, args.video_encoder)
-    meta = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()}
+    peak_alloc = peak_res = None
+    if cuda:
+        pre = state.get("pre_peak") or (0, 0)
+        peak_alloc = max(pre[0], torch.cuda.max_memory_allocated(device)) / 2**30
+        peak_res = max(pre[1], torch.cuda.max_memory_reserved(device)) / 2**30
+    meta = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items() if not k.startswith("_")}
     meta.update(width=width, height=height, frames=frames, boundary_ratio=boundary, video_encoder_used=used,
                 high=high_path.name, low=low_path.name, seconds=round(time.perf_counter() - state["t0"], 1),
                 total_seconds=round(time.perf_counter() - t_start, 1),
                 time_to_first_step=round(state["first_step"], 1) if state["first_step"] else None,
                 step_seconds=[s.get("host_s") for s in tel.step_times],
-                peak_vram_alloc_gb=round(torch.cuda.max_memory_allocated() / 2**30, 2) if device.type == "cuda" else None,
+                peak_vram_alloc_gb=round(peak_alloc, 2) if peak_alloc is not None else None,
+                peak_vram_reserved_gb=round(peak_res, 2) if peak_res is not None else None,
+                peak_rss_gb=tel.peaks.get("rss_gb"),
+                peak_since_denoise_alloc_gb=round(torch.cuda.max_memory_allocated(device) / 2**30, 2) if cuda else None,
                 vram_plan=plan_.as_dict() if plan_ else None,
                 attention=attention.resolved if attention else "diffusers-native",
-                fp8_dequant=dict(FP8_STATS) if FP8_STATS["on"] else None,
-                perf_report=str(out.with_suffix("")) + ".perf.md")
+                attention_stats=dict(attention.stats) if attention else None,
+                fp8=wan_fp8.snapshot(),
+                fp8_dequant=({"on": True, "calls": wan_fp8.STATS.get("bf16_dequant", 0),
+                              "bytes": wan_fp8.STATS.get("dequant_bytes", 0)} if FP8_STATS["on"] else None),
+                resolved=resolved, fallbacks=fallbacks, optimizations=optimizations,
+                profile_applied=getattr(args, "_profile_applied", {}), autotune=autotune_rec,
+                streamer=streamer_stats or None, residency=records["residency"] or None,
+                expert_release=records["expert_release"] or None, vae_runs=records["vae"] or None,
+                stage_seconds={k: v.get("host_s") for k, v in tel.stage_times.items()},
+                perf_report=str(out.with_suffix("")) + ".perf.md", **gpu)
     if blocks_cfg is not None:
         meta["chunked_blocks"] = dict(blocks_cfg.stats)
-    out.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    if resolved.get("fp8_matmul") or args.fp8_matmul:
+        log("FP8: " + wan_fp8.summary_line())
+    if fallbacks:
+        log(f"Fallbacks used: {fallbacks}")
+    out.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
     log(f"Saved {out}")
     return out
 
@@ -803,15 +1186,17 @@ def parse(argv=None):
     g.add_argument("--no-hard-cap", dest="hard_cap", action="store_false",
                    help="do not set the per-process allocator cap (allows driver sysmem fallback)")
     g.add_argument("--force", action="store_true", help="baseline: run even if the VRAM estimate does not fit")
-    g.add_argument("--chunk", default="auto", help="tokens per chunk in the optimized block: auto | N | off")
+    g.add_argument("--chunk", default="auto",
+                   help="tokens per chunk in the optimized block: auto | auto-max (also tries 24k-48k) | N | off")
     g.add_argument("--attention", default="auto",
                    choices=("auto", "sdpa", "flash", "efficient", "cudnn", "sage", "reference"))
     g.add_argument("--allow-approximate", action="store_true", help="permit approximate kernels (sage)")
     g.add_argument("--rope-precision", choices=("fp64", "fp32"), default="fp64")
     g.add_argument("--weight-stream", choices=("diffusers", "custom"), default="diffusers",
                    help="custom = double-buffered event-driven streamer (EXPERIMENTAL until benchmarked)")
-    g.add_argument("--stream-slots", type=int, default=2)
-    g.add_argument("--resident-blocks", type=int, default=0)
+    g.add_argument("--stream-slots", type=int, default=2, help="custom streamer slots (3 = triple buffering)")
+    g.add_argument("--resident-blocks", default="0",
+                   help="custom streamer: blocks kept on the GPU for the whole run: N | auto (V12 planner)")
     g.add_argument("--t5", choices=("stream", "diffusers", "legacy"), default="stream",
                    help="stream: CPU embedding + 2-slot block streaming; legacy: pre-V1 path (10.7 GiB peak)")
     g.add_argument("--embed-cache", choices=("on", "off"), default="on")
@@ -820,7 +1205,43 @@ def parse(argv=None):
     g.add_argument("--step-cache", default=None, help="EXPERIMENTAL: fbcache:<threshold> (off by default)")
     g.add_argument("--video-encoder", choices=("x264", "nvenc"), default="x264")
     g.add_argument("--save-latents", default="", help="also save the final latents (.pt) for quality checks")
-    args = p.parse_args(argv)
+    # ---- Round V11-V15 (see VIDEO-ENGINE-V11-V15.md); defaults keep the pre-V11 behaviour
+    v = p.add_argument_group("Nova video engine (Round V11-V15)")
+    v.add_argument("--speed-profile", default="quality",
+                   help="quality (default, exact, unchanged) | balanced (custom stream + cuDNN + BF16) | "
+                        "turbo-fp8 (+ FP8 matmul, APPROXIMATE) | auto (V15 controller, EXPERIMENTAL)")
+    v.add_argument("--quality-pref", choices=("exact", "balanced", "fast"), default="exact",
+                   help="auto profile: what the controller may enable (fast = approximate knobs allowed)")
+    v.add_argument("--no-attention-fallback", dest="attention_fallback", action="store_false",
+                   help="fail instead of falling back to memory-efficient SDPA when the chosen kernel is unavailable")
+    v.add_argument("--residency", choices=("off", "static", "adaptive"), default="static",
+                   help="custom streamer: off = never keep blocks resident; static = --resident-blocks; "
+                        "adaptive = also re-plan between steps from the measured peak (V12)")
+    v.add_argument("--triple-buffer", action="store_true", help="custom streamer: 3 slots (prefetch distance 2)")
+    v.add_argument("--expert-release", choices=("legacy", "gc", "eager"), default="gc",
+                   help="how the high-noise expert leaves RAM at the swap: gc (default: full gc pass when the low "
+                        "expert starts), eager (drop its tensors at the swap), legacy (pre-V11)")
+    v.add_argument("--fp8-audit", action="store_true",
+                   help="with --fp8-matmul: profile one FP8 Linear once and record the CUDA kernel names")
+    v.add_argument("--vae-tiling", default="default",
+                   help="default (diffusers 256/192, unchanged) | auto (fewest tiles that fit, 64 px overlap, "
+                        "OOM step-down) | off | <H>x<W>[:<overlap>]")
+    v.add_argument("--vae-dtype", choices=("fp32", "bf16", "fp16"), default="fp32",
+                   help="fp32 = reference; bf16/fp16 are APPROXIMATE (NaN/Inf -> automatic FP32 recompute)")
+    v.add_argument("--vae-channels-last", action="store_true", help="EXPERIMENTAL channels_last_3d VAE weights")
+    v.add_argument("--history", choices=("on", "off"), default="on",
+                   help="append measured results to outputs\\wan\\perf-history.jsonl (used by --speed-profile auto)")
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    args = p.parse_args(argv_list)
+    import wan_profiles
+
+    args._explicit = wan_profiles.explicit_dests(p, argv_list)
+    wan_profiles.apply(args, args._explicit, log=None)
+    if str(args.resident_blocks) != "auto":
+        try:
+            args.resident_blocks = int(args.resident_blocks)
+        except ValueError:
+            p.error("--resident-blocks must be a number or auto")
     if args.prompt_file:
         args.prompt = Path(args.prompt_file).read_text(encoding="utf-8-sig").strip()
     if args.steps is None:
@@ -832,6 +1253,11 @@ def parse(argv=None):
 
 def main(argv=None) -> None:
     args = parse(argv)
+    if args.speed_profile != "quality":
+        import wan_profiles
+
+        log(f"Speed profile {args.speed_profile}: {wan_profiles.DESCRIPTIONS[args.speed_profile]}"
+            f"{'; set ' + str(args._profile_applied) if args._profile_applied else ''}")
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     if args.plan:
         plan(args)

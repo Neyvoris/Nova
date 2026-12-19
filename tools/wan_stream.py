@@ -25,6 +25,18 @@ This streamer:
 
 CPU copies are the tensors loaded from the checkpoint (never copied back from the GPU).
 Disabled by default (--weight-stream diffusers); enable with --weight-stream custom.
+
+Round V12 (adaptive GPU residency):
+  * resident blocks are initialised through the two persistent pinned staging buffers (the pinned
+    memory pool) instead of one fresh pinned allocation per block;
+  * set_resident(k) changes the number of resident blocks at a safe point (between diffusion steps):
+    promotion copies the blocks once and they are never streamed again (saves k x 0.356 GiB of H2D
+    and of host staging memcpy per step); demotion frees their arenas after a device sync;
+  * the loader splits its time into staging_copy_ms (pageable -> pinned memcpy, CPU) and
+    staging_wait_ms (waiting until a staging buffer's previous H2D finished), so a loader-bound
+    stream can be told apart from a compute-bound one;
+  * slots >= 3 is triple buffering (prefetch distance = slots - 1).
+Residency is exact: the same weight bytes are used, only where they live changes.
 """
 from __future__ import annotations
 
@@ -205,7 +217,11 @@ class BlockStreamer:
         self.loader = threading.Thread(target=self._loader, name="wan-weight-loader", daemon=True)
         self.loader.start()
         self.h2d_bytes = 0
+        self.h2d_blocks = 0
+        self.copy_ms = 0.0
+        self.wait_ms = 0.0
         self.handles = []
+        self.resident_changes = []
         for i in range(self.resident):
             arena = torch.empty(self.layouts[i].total, dtype=torch.uint8, device=self.device)
             self._copy_sync(i, arena)
@@ -220,10 +236,16 @@ class BlockStreamer:
 
     # ------------------------------------------------------------- loading
     def _copy_sync(self, i, arena):
+        """Synchronous one-off copy (resident blocks). Reuses pinned staging buffer 0 (pinned pool)."""
         lay = self.layouts[i]
-        tmp = self.torch.empty(lay.total, dtype=self.torch.uint8, pin_memory=self.pinned)
-        lay.copy_to_staging(tmp)
-        arena[:lay.total].copy_(tmp, non_blocking=False)
+        if self.pinned and self.staging:
+            if self.staging_ev[0] is not None:
+                self.staging_ev[0].synchronize()
+            buf = self.staging[0]
+        else:
+            buf = self.torch.empty(lay.total, dtype=self.torch.uint8)
+        lay.copy_to_staging(buf)
+        arena[:lay.total].copy_(buf[:lay.total], non_blocking=False)
         self.h2d_bytes += lay.total
 
     def _loader(self):
@@ -250,9 +272,13 @@ class BlockStreamer:
                 if self.pinned:
                     k = self.staging_next
                     self.staging_next ^= 1
+                    tw = time.perf_counter()
                     if self.staging_ev[k] is not None:
                         self.staging_ev[k].synchronize()      # loader thread only: staging k is free again
+                    tc = time.perf_counter()
+                    self.wait_ms += (tc - tw) * 1000
                     lay.copy_to_staging(self.staging[k])
+                    self.copy_ms += (time.perf_counter() - tc) * 1000
                     self.arenas[slot][:lay.total].copy_(self.staging[k][:lay.total], non_blocking=True)
                     ev = torch.cuda.Event()
                     ev.record(self.copy_stream)
@@ -265,6 +291,7 @@ class BlockStreamer:
                     ev.record(self.copy_stream)
             self.ready[slot] = ev
             self.h2d_bytes += lay.total
+            self.h2d_blocks += 1
             if self.tel is not None:
                 self.tel.count("h2d_bytes", lay.total)
                 self.tel.count("h2d_host_ms", (time.perf_counter() - t0) * 1000)
@@ -348,6 +375,61 @@ class BlockStreamer:
                 self._request(nxt)
             return None
         return post
+
+    # ------------------------------------------------------------- Round V12: residency at safe points
+    def _drain(self):
+        """Wait until every enqueued H2D copy has been enqueued and finished (safe point only)."""
+        for blk, sig in list(self.pending.items()):
+            sig.wait(timeout=600)
+        if self.error is not None:
+            raise RuntimeError(f"weight streamer loader failed: {self.error!r}") from self.error
+        self.copy_stream.synchronize()
+
+    def set_resident(self, k: int, reason: str = "") -> int:
+        """Change the resident block count to k (0 .. n-1). Call ONLY between diffusion steps (no block
+        is computing). Returns the new count. Promotion: blocks [old, k) are copied once into their own
+        arenas. Demotion: blocks [k, old) are unbound (back to CPU) and their arenas freed after a sync."""
+        torch = self.torch
+        k = max(0, min(int(k), self.n - 1))
+        old = self.resident
+        if k == old:
+            return old
+        self._drain()
+        torch.cuda.current_stream().synchronize()
+        if k > old:
+            for i in range(old, k):
+                try:
+                    arena = torch.empty(self.layouts[i].total, dtype=torch.uint8, device=self.device)
+                except RuntimeError:                    # OOM under the hard cap: keep what was promoted so far
+                    self.resident = i
+                    self.resident_changes.append({"from": old, "to": i, "reason": "allocation failed"})
+                    self._request(self._next_streamed(self.resident - 1 if self.resident else -1))
+                    raise
+                s = self.block_slot.pop(i, None)
+                if s is not None:                       # a prefetched copy of a block that becomes resident
+                    self.slot_block[s] = None
+                    self.ran[s] = True
+                    self.busy[s] = False
+                self.pending.pop(i, None)
+                self._copy_sync(i, arena)
+                self.layouts[i].bind(arena)
+                self.res_arenas[i] = arena
+        else:
+            for i in range(k, old):
+                self.layouts[i].bind(None)
+                self.res_arenas.pop(i, None)
+            torch.cuda.empty_cache()
+        self.resident = k
+        self.resident_changes.append({"from": old, "to": k, "reason": reason})
+        self.log(f"Streamer: resident blocks {old} -> {k}" + (f" ({reason})" if reason else ""))
+        self._request(self._next_streamed(self.resident - 1 if self.resident else -1))
+        return k
+
+    def stats(self) -> dict:
+        return {"blocks": self.n, "block_gib": round(self.block_bytes / 2**30, 4), "slots": self.slots,
+                "resident": self.resident, "pinned_staging": self.pinned, "h2d_gib": round(self.h2d_bytes / 2**30, 2),
+                "h2d_blocks": self.h2d_blocks, "staging_copy_ms": round(self.copy_ms, 1),
+                "staging_wait_ms": round(self.wait_ms, 1), "resident_changes": list(self.resident_changes)}
 
     def close(self):
         for h in self.handles:

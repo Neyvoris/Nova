@@ -26,6 +26,19 @@ MODELS = [
     {"id": "wan2.2-i2v-a14b-uncensored-lightx2v", "display": "Wan 2.2 I2V A14B Uncensored + LightX2V 4-step (local)",
      "speed": "~10-25 min incl. model swap", "strengths": "Image-to-video; text-to-video via Qwen Image first frame",
      "price": "local", "modalities": ["text", "image"]},
+    # Round V11 speed profiles (same checkpoints, same 4 LightX2V steps, same resolution and frames)
+    {"id": "wan2.2-i2v-a14b-uncensored-lightx2v-balanced",
+     "display": "Wan 2.2 I2V A14B + LightX2V, Balanced profile (custom streaming + cuDNN, exact math)",
+     "speed": "faster than default (measured -12 % at 832x480x49)", "strengths": "Same quality class as default",
+     "price": "local", "modalities": ["text", "image"]},
+    {"id": "wan2.2-i2v-a14b-uncensored-lightx2v-turbo-fp8",
+     "display": "Wan 2.2 I2V A14B + LightX2V, Turbo FP8 profile (approximate FP8 matmul)",
+     "speed": "fastest (measured -23 % at 832x480x49)", "strengths": "SSIM 0.978 vs default in one test",
+     "price": "local", "modalities": ["text", "image"]},
+    {"id": "wan2.2-i2v-a14b-uncensored-lightx2v-auto",
+     "display": "Wan 2.2 I2V A14B + LightX2V, Auto profile (controller picks exact knobs; experimental)",
+     "speed": "depends on measured history", "strengths": "Adapts to free VRAM/RAM",
+     "price": "local", "modalities": ["text", "image"]},
     {"id": "wan2.2-i2v-a14b-uncensored-base", "display": "Wan 2.2 I2V A14B Uncensored, 40 steps CFG (local)",
      "speed": "1-2 h", "strengths": "No speed adapter", "price": "local", "modalities": ["text", "image"]},
 ]
@@ -70,6 +83,12 @@ class NovaLocalVideoProvider(VideoGenProvider):
                "resolution": "720p" if resolution in ("720p", "768p", "1080p") else "480p",
                "frames": frames, "fps": fps, "negative": negative_prompt, "source": "hermes",
                "quality": "full" if str(model).endswith("-base") else "turbo"}
+        profile = kwargs.get("speed_profile")
+        for suffix in ("balanced", "turbo-fp8", "auto"):
+            if str(model).endswith("-" + suffix):
+                profile = profile or suffix
+        if profile:
+            req["speed_profile"] = profile           # Round V11; otherwise the controller config decides
         if seed is not None:
             req["seed"] = seed
         try:

@@ -1,0 +1,116 @@
+"""Round V11: speed profiles for the Nova video engine (Wan 2.2 I2V A14B, LightX2V 4 steps).
+
+A profile is a named set of wan_video.py flags. Flags given explicitly on the command line (or in
+the controller's engine_args) always win over the profile. Nothing approximate is enabled unless the
+profile itself is the explicit approximate choice (turbo-fp8) or --allow-approximate is passed.
+
+  quality    the existing exact optimized implementation, unchanged defaults:
+             --engine optimized, diffusers block streaming, --attention auto (memory-efficient SDPA),
+             BF16 compute from the FP8 checkpoint (dequantised per matmul). DEFAULT.
+  balanced   custom weight streamer (bit-identical video to quality in the 832x480x49 test of
+             2026-12-19), cuDNN SDPA when this GPU/PyTorch supports it (exact algorithm, different
+             summation order), BF16 compute, eager release of the high-noise expert at the swap.
+  turbo-fp8  balanced + FP8 tensor-core matmul (activations quantised to FP8 per tensor).
+             APPROXIMATE; selecting this profile is the explicit approximate choice.
+  auto       wan_autotune.py picks the knobs from this GPU/RAM state and from measured history at
+             the same resolution/frames; --quality-pref (exact | balanced | fast) bounds it. Only
+             exact knobs unless --quality-pref fast. EXPERIMENTAL until benchmarked.
+
+Fallbacks (automatic, logged, counted in the job meta under "fallbacks"):
+  cuDNN attention unavailable or refusing a shape -> memory-efficient SDPA (exact)
+  custom streamer cannot start (no CUDA / pinned memory refused) -> diffusers block streaming
+  FP8 matmul on a GPU below SM 8.9 or a layer that does not qualify -> BF16 dequant matmul (exact)
+"""
+from __future__ import annotations
+
+PROFILES: dict[str, dict] = {
+    "quality": {},
+    "balanced": {"engine": "optimized", "weight_stream": "custom", "attention": "cudnn", "fp8_matmul": False,
+                 "expert_release": "eager"},
+    "turbo-fp8": {"engine": "optimized", "weight_stream": "custom", "attention": "cudnn", "fp8_matmul": True,
+                  "allow_approximate": True, "expert_release": "eager"},
+    "auto": {"engine": "optimized"},
+}
+ALIASES = {"turbo": "turbo-fp8", "turbo_fp8": "turbo-fp8", "fp8": "turbo-fp8", "exact": "quality",
+           "default": "quality", "": "quality", None: "quality"}
+APPROXIMATE = {"turbo-fp8"}
+DESCRIPTIONS = {
+    "quality": "exact optimized engine (existing defaults)",
+    "balanced": "custom streaming + cuDNN attention + BF16 (exact math)",
+    "turbo-fp8": "custom streaming + cuDNN attention + FP8 matmul (APPROXIMATE)",
+    "auto": "auto performance controller (EXPERIMENTAL)",
+}
+
+
+def normalize(name) -> str:
+    key = ALIASES.get(name, name)
+    key = str(key).strip().lower() if key is not None else "quality"
+    key = ALIASES.get(key, key)
+    if key not in PROFILES:
+        raise ValueError(f"unknown speed profile {name!r}; choose from {sorted(PROFILES)}")
+    return key
+
+
+def explicit_dests(parser, argv) -> set[str]:
+    """dest names of options that appear literally in argv (so a profile does not override them)."""
+    table = getattr(parser, "_option_string_actions", {})
+    out = set()
+    for tok in argv or []:
+        if not isinstance(tok, str) or not tok.startswith("-"):
+            continue
+        action = table.get(tok.split("=", 1)[0])
+        if action is not None:
+            out.add(action.dest)
+    return out
+
+
+def apply(args, explicit: set[str] | None = None, log=print) -> dict:
+    """Apply args.speed_profile to args in place; explicit flags win. Returns what was set."""
+    explicit = explicit or set()
+    name = normalize(getattr(args, "speed_profile", "quality"))
+    args.speed_profile = name
+    applied = {}
+    for key, value in PROFILES[name].items():
+        if key in explicit:
+            continue
+        if getattr(args, key, None) != value:
+            applied[key] = value
+        setattr(args, key, value)
+    if getattr(args, "fp8_matmul", False) and not getattr(args, "allow_approximate", False) and \
+            "fp8_matmul" not in explicit:
+        args.fp8_matmul = False           # never approximate without an explicit choice
+    args._profile_applied = applied
+    if log and name != "quality":
+        log(f"Speed profile {name}: {DESCRIPTIONS[name]}; set {applied or 'nothing (explicit flags win)'}")
+    return applied
+
+
+def active_optimizations(args, resolved: dict | None = None) -> list[str]:
+    """Human-readable list for the heartbeat / UI."""
+    r = resolved or {}
+    out = []
+    if getattr(args, "engine", "optimized") == "optimized":
+        out.append(f"chunked exact blocks (chunk {r.get('chunk', getattr(args, 'chunk', 'auto'))})")
+        out.append("VRAM governor (hard cap)" if getattr(args, "hard_cap", True) else "VRAM governor (soft)")
+    ws = r.get("weight_stream", getattr(args, "weight_stream", "diffusers"))
+    if ws == "custom":
+        out.append(f"custom weight streaming ({r.get('stream_slots', getattr(args, 'stream_slots', 2))} slots, "
+                   f"{r.get('resident_blocks', getattr(args, 'resident_blocks', 0))} resident)")
+    else:
+        out.append("diffusers block streaming")
+    out.append(f"attention {r.get('attention', getattr(args, 'attention', 'auto'))}")
+    if r.get("fp8_matmul", getattr(args, "fp8_matmul", False)):
+        out.append("FP8 matmul (approximate)")
+    else:
+        out.append("BF16 compute")
+    er = getattr(args, "expert_release", "gc")
+    if er != "legacy":
+        out.append(f"expert release {er}")
+    vt = getattr(args, "vae_tiling", "default")
+    if vt != "default":
+        out.append(f"VAE tiling {vt}")
+    if getattr(args, "vae_dtype", "fp32") != "fp32":
+        out.append(f"VAE {args.vae_dtype} (approximate)")
+    if getattr(args, "embed_cache", "on") == "on":
+        out.append("prompt embedding cache")
+    return out

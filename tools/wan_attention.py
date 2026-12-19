@@ -76,18 +76,40 @@ def _fused_choice(q, k, v) -> str:
 
 
 class Attention:
-    def __init__(self, mode: str = "auto", allow_approximate: bool = False, log=print):
+    """fallback=True (Round V11 default): a backend that is unavailable at setup, or that refuses a
+    shape at run time, is replaced by memory-efficient SDPA (exact) and the reason is counted in
+    self.stats instead of failing the job. fallback=False restores the strict Round V4 behaviour."""
+
+    def __init__(self, mode: str = "auto", allow_approximate: bool = False, log=print, fallback: bool = True):
         if mode not in MODES:
             raise ValueError(f"--attention must be one of {MODES}")
         self.mode = mode
+        self.requested = mode
         self.allow_approximate = allow_approximate
         self.log = log
+        self.fallback = fallback
         self.backends = None
         self.resolved = None
         self.caps = {}
         self.reported = False
+        self.stats = {"calls": 0, "fallback_calls": 0, "reasons": {}, "setup_fallback": None}
+
+    def _note(self, reason: str) -> None:
+        r = self.stats["reasons"]
+        r[reason] = r.get(reason, 0) + 1
 
     def setup(self, device=None) -> str:
+        try:
+            return self._setup(device)
+        except AttentionUnavailable as error:
+            if not self.fallback or self.mode in ("auto", "efficient", "reference"):
+                raise
+            self.stats["setup_fallback"] = f"{self.mode}: {error}"
+            self.log(f"Attention fallback: {error}; using memory-efficient SDPA (exact) instead")
+            self.mode = "efficient"
+            return self._setup(device)
+
+    def _setup(self, device=None) -> str:
         import torch
         from torch.nn.attention import SDPBackend
 
@@ -153,19 +175,43 @@ class Attention:
         if not self.reported:
             self.reported = True
             try:
-                self.log(f"Attention kernel PyTorch would pick for {tuple(qt.shape)}: {_fused_choice(qt, kt, vt)}")
+                self.log(f"Attention for {tuple(qt.shape)}: active backend list {self.resolved}; "
+                         f"PyTorch's unrestricted choice would be {_fused_choice(qt, kt, vt)}")
             except Exception:
                 pass
+        self.stats["calls"] += 1
         if self.mode == "sage":
             import comfy_kitchen as ck
 
-            return ck.int8_attention(qt, kt, vt).transpose(1, 2)
+            try:
+                return ck.int8_attention(qt, kt, vt).transpose(1, 2)
+            except (RuntimeError, ValueError, NotImplementedError) as error:
+                if not self.fallback:
+                    raise
+                return self._fallback_call(qt, kt, vt, f"sage:{type(error).__name__}")
         if self.mode == "reference":
             size = qt.shape[0] * qt.shape[1] * qt.shape[2] * kt.shape[2] * 4
             if size > REFERENCE_LIMIT_BYTES:
                 raise AttentionUnavailable(f"--attention reference would allocate {size / 2**30:.1f} GiB "
                                            "for the score matrix; it is for small tests only")
-        with sdpa_kernel(self.backends):
+        try:
+            with sdpa_kernel(self.backends):
+                out = F.scaled_dot_product_attention(qt, kt, vt, dropout_p=0.0, is_causal=False)
+        except RuntimeError as error:
+            if not self.fallback or self.mode in ("efficient", "reference", "auto"):
+                raise
+            return self._fallback_call(qt, kt, vt, f"{self.mode}:shape{tuple(qt.shape[2:])}x{kt.shape[2]}")
+        return out.transpose(1, 2)
+
+    def _fallback_call(self, qt, kt, vt, reason):
+        import torch.nn.functional as F
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        self.stats["fallback_calls"] += 1
+        if reason not in self.stats["reasons"]:
+            self.log(f"Attention fallback to memory-efficient SDPA ({reason})")
+        self._note(reason)
+        with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
             out = F.scaled_dot_product_attention(qt, kt, vt, dropout_p=0.0, is_causal=False)
         return out.transpose(1, 2)
 

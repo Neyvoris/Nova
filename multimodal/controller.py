@@ -287,10 +287,25 @@ class Controller:
             "resolution": req.get("resolution") or "", "width": req.get("width"), "height": req.get("height"),
             "seed": seed, "frames": frames, "fps": int(req.get("fps") or self.cfg["video"]["fps"]),
             "steps": req.get("steps"), "quality": req.get("quality") or "turbo",
+            "speed_profile": self._speed_profile(req.get("speed_profile")),
+            "quality_pref": req.get("quality_pref") if req.get("quality_pref") in ("exact", "balanced", "fast")
+            else None,
             "enhance": req.get("enhance"), "source": req.get("source") or "api",
             "mock": req.get("mock"), "created": time.time(), "attempts": 0, "stage": "queued",
             "outputs": [], "media": [], "events": [],
         }
+
+    SPEED_PROFILES = ("quality", "balanced", "turbo-fp8", "auto")
+
+    def _speed_profile(self, value):
+        """Round V11: None -> config default at plan time; aliases as in tools\\wan_profiles.py."""
+        if value in (None, ""):
+            return None
+        v = {"turbo": "turbo-fp8", "fp8": "turbo-fp8", "exact": "quality", "default": "quality"}.get(
+            str(value).lower(), str(value).lower())
+        if v not in self.SPEED_PROFILES:
+            raise ValueError(f"speed_profile must be one of {self.SPEED_PROFILES}")
+        return v
 
     def get(self, jid: str) -> dict | None:
         with self.lock:
@@ -498,7 +513,9 @@ class Controller:
                  "seed": job["seed"], "lightx2v": job["quality"] != "full" and vcfg["lightx2v"],
                  "steps": job["steps"], "blocks_per_group": vcfg["blocks_per_group"],
                  "fp8_matmul": vcfg["fp8_matmul"], "out": self._out_path(job, ".mp4"), "mock": job.get("mock"),
-                 "engine_args": list(vcfg.get("engine_args") or [])}
+                 "engine_args": list(vcfg.get("engine_args") or []),
+                 "speed_profile": job.get("speed_profile") or vcfg.get("speed_profile", "quality"),
+                 "quality_pref": job.get("quality_pref") or vcfg.get("quality_pref", "exact")}
         if k == "video":
             video["image"] = job["resolved_images"][0]
             return [("video", video)]
@@ -675,8 +692,11 @@ class Controller:
             return None
         now = time.time()
         rest = 0.0
+        hb = job.get("heartbeat") or {}
         beta = video_guard.block_eta(job, job.get("heartbeat"), self.stats) if job.get("heartbeat") else None
-        if beta is not None:
+        if hb.get("eta_s") is not None and str(job.get("stage", "")).startswith("video"):
+            rest += float(hb["eta_s"])       # Round V15: the worker's own estimate (measured steps + VAE)
+        elif beta is not None:
             rest += beta
         elif job.get("step") and job.get("steps") and job.get("denoise_started"):
             per = (job["step_time"] - job["denoise_started"]) / max(job["step"], 1)
@@ -764,11 +784,14 @@ class Controller:
                 "finished", "seconds", "error", "error_kind", "outputs", "media", "frame", "aspect", "width",
                 "height", "seed", "frames", "fps", "attempts", "source", "text_restored", "plan", "part",
                 "frame_prompt", "motion_prompt", "prompt_by_qwen4", "preview", "timings", "block", "blocks",
-                "heartbeat", "attempt_history", "failure_reason")
+                "heartbeat", "attempt_history", "failure_reason", "speed_profile", "quality_pref")
         out = {k: job.get(k) for k in keys if job.get(k) is not None}
         if job["status"] == "running":
             out["elapsed"] = round(time.time() - job.get("started", time.time()), 1)
             out["eta"] = self.eta(job)
+            hb = job.get("heartbeat") or {}
+            if hb.get("eta_err_s") is not None and str(job.get("stage", "")).startswith("video"):
+                out["eta_err"] = hb["eta_err_s"]
         if brief:
             out.pop("heartbeat", None)
             out.pop("attempt_history", None)

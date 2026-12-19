@@ -174,7 +174,10 @@ def summarize_heartbeat(hb: dict | None) -> dict | None:
         return None
     keep = ("stage", "step", "steps", "block", "blocks", "expert", "alloc_gb", "reserved_gb", "dev_free_gb",
             "gpu_dedicated_gb", "gpu_shared_gb", "rss_gb", "ram_avail_gb", "commit_gb", "temp_c", "power_w",
-            "util_pct", "since_progress_s", "stalled", "flags", "_age_s", "pcie_gen", "pcie_width")
+            "util_pct", "since_progress_s", "stalled", "flags", "_age_s", "pcie_gen", "pcie_width",
+            # Round V15: live ETA, profile and VAE tile progress written by tools\\wan_video.py
+            "detail", "eta_s", "eta_err_s", "eta_basis", "progress_pct", "elapsed_s", "profile", "optimizations",
+            "approximate", "vae_done", "vae_total", "vae_eta_s")
     return {k: hb.get(k) for k in keep if hb.get(k) is not None}
 
 

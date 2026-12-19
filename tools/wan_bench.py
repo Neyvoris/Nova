@@ -19,7 +19,17 @@
   python tools\\wan_bench.py                      dry run (DEFAULT): plan, VRAM and time ESTIMATES only,
                                                    nothing is loaded, nothing touches the GPU
   python tools\\wan_bench.py --run --cases 1      really runs case 1 with both engines (loads the model!)
-  python tools\\wan_bench.py --compare DIR         recompute the comparison report of an earlier run
+  python tools\\wan_bench.py --compare DIR [DIR..] recompute the comparison report (several folders: runs with
+                                                   identical inputs are compared across folders)
+  python tools\\wan_bench.py --run --cases 3 --engines A,B --reference-dir DIR
+                                                   run A and B and compare them with the runs in DIR too
+
+Round V11-V15 (2026-12-19): presets for the new profiles (quality, balanced, turbo-fp8,
+optimized-custom-cudnn, optimized-custom-cudnn-fp8, optimized-custom-sage-fp8, optimized-custom-resident,
+optimized-auto); REPORT.md uses "baseline" as reference, else "optimized", else the first stable run
+(--reference LABEL overrides); it adds SSIM, PSNR, latency, throughput, peak VRAM/RAM, real time saved,
+FP8 GEMM counts and fallbacks. Engine labels include extra flags, so runs that differ only by
+--attention/--fp8-matmul are no longer mixed up.
 
 Every case runs in its own process (cold start: experts read from disk, CUDA context new). With
 --repeat 2 the second run of a case is the "warm start" (checkpoint files in the Windows file cache).
@@ -62,7 +72,22 @@ ENGINES = {
     "optimized-sage": ["--engine", "optimized", "--attention", "sage", "--allow-approximate"],   # approximate
     "optimized-fp8mm": ["--engine", "optimized", "--fp8-matmul"],                                # approximate
     "optimized-fbcache": ["--engine", "optimized", "--step-cache", "fbcache:0.05"],              # approximate
+    # ---- Round V11-V15 presets
+    "quality": ["--speed-profile", "quality"],
+    "balanced": ["--speed-profile", "balanced"],
+    "turbo-fp8": ["--speed-profile", "turbo-fp8", "--fp8-audit"],                                # approximate
+    "optimized-custom-cudnn": ["--engine", "optimized", "--weight-stream", "custom", "--attention", "cudnn"],
+    "optimized-custom-cudnn-fp8": ["--engine", "optimized", "--weight-stream", "custom", "--attention", "cudnn",
+                                   "--fp8-matmul", "--allow-approximate", "--fp8-audit"],         # approximate
+    "optimized-custom-sage-fp8": ["--engine", "optimized", "--weight-stream", "custom", "--attention", "sage",
+                                  "--fp8-matmul", "--allow-approximate", "--fp8-audit"],          # approximate
+    "optimized-custom-resident": ["--engine", "optimized", "--weight-stream", "custom", "--attention", "cudnn",
+                                  "--resident-blocks", "auto", "--residency", "adaptive", "--expert-release", "eager"],
+    "optimized-auto": ["--speed-profile", "auto", "--quality-pref", "fast", "--fp8-audit"],     # approximate
 }
+APPROXIMATE_ENGINES = {"optimized-sage", "optimized-fp8mm", "optimized-fbcache", "turbo-fp8", "optimized-custom-cudnn-fp8",
+                       "optimized-custom-sage-fp8", "optimized-auto"}
+REFERENCE_ORDER = ("baseline", "optimized", "quality")
 DEFAULT_PROMPT = ("A small chrome robot on a desk slowly turns its head, its cyan eyes blink, soft studio light, "
                   "gentle camera push-in")
 UV = ["uv", "run", "--no-project", "--python", "3.12", "--script"]
@@ -93,10 +118,11 @@ def estimate(w, h, f, steps=4):
 def latent_metrics(a, b) -> dict:
     import torch
 
-    a, b = a.float().flatten(), b.float().flatten()
+    a, b = a.double().flatten(), b.double().flatten()       # FP64: FP32 sums over ~5M values drifted to 0.9999
     mse = torch.mean((a - b) ** 2).item()
     peak = max(a.abs().max().item(), 1e-8)
-    return {"latent_mse": mse, "latent_cos": torch.nn.functional.cosine_similarity(a, b, dim=0).item(),
+    cos = 1.0 if mse == 0 else torch.nn.functional.cosine_similarity(a, b, dim=0).item()
+    return {"latent_mse": mse, "latent_cos": cos,
             "latent_psnr_db": (99.0 if mse == 0 else 10 * math.log10(peak ** 2 / mse)),
             "latent_max_abs": (a - b).abs().max().item()}
 
@@ -120,6 +146,59 @@ def video_metrics(a_path, b_path) -> dict:
     tb = float(np.mean(np.abs(np.diff(b, axis=0)))) if n > 1 else 0.0
     return {"frames_compared": n, "video_psnr_db": round(psnr, 2), "temporal_mad_a": round(ta, 3),
             "temporal_mad_b": round(tb, 3), "temporal_mad_change_pct": round(100 * (tb - ta) / max(ta, 1e-6), 2)}
+
+
+def _luma(frames):
+    return frames[..., 0] * 0.299 + frames[..., 1] * 0.587 + frames[..., 2] * 0.114
+
+
+def _blur(x, sigma=1.5):
+    """Gaussian blur over the two spatial axes (scipy), box blur fallback (numpy only)."""
+    import numpy as np
+
+    try:
+        from scipy.ndimage import gaussian_filter
+
+        return gaussian_filter(x, sigma=(0, sigma, sigma), truncate=3.5)
+    except Exception:
+        k = 7
+        pad = np.pad(x, ((0, 0), (k // 2, k // 2), (k // 2, k // 2)), mode="reflect")
+        c = pad.cumsum(1).cumsum(2)
+        c = np.pad(c, ((0, 0), (1, 0), (1, 0)))
+        return (c[:, k:, k:] - c[:, :-k, k:] - c[:, k:, :-k] + c[:, :-k, :-k]) / (k * k)
+
+
+def ssim_frames(a, b) -> float:
+    """Mean SSIM (Wang et al. 2004, Gaussian sigma 1.5, K1 0.01, K2 0.03, L 255) on luma, over all frames.
+    a, b: float arrays [T, H, W, 3] in 0..255."""
+    import numpy as np
+
+    x, y = _luma(np.asarray(a, dtype=np.float64)), _luma(np.asarray(b, dtype=np.float64))
+    c1, c2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2
+    mx, my = _blur(x), _blur(y)
+    sxx = _blur(x * x) - mx * mx
+    syy = _blur(y * y) - my * my
+    sxy = _blur(x * y) - mx * my
+    s = ((2 * mx * my + c1) * (2 * sxy + c2)) / ((mx * mx + my * my + c1) * (sxx + syy + c2))
+    return float(s.mean())
+
+
+def quality_metrics(a_path, b_path) -> dict:
+    """PSNR (all channels) and SSIM (luma) between two videos, frame by frame (MEASURED)."""
+    import numpy as np
+
+    a, b = read_video(a_path), read_video(b_path)
+    n = min(len(a), len(b))
+    a, b = a[:n], b[:n]
+    if a.shape != b.shape:
+        return {"error": f"frame size differs {a.shape} vs {b.shape}"}
+    mse = float(np.mean((a - b) ** 2))
+    out = {"frames_compared": n, "video_psnr_db": round(99.0 if mse == 0 else 10 * math.log10(255.0 ** 2 / mse), 2),
+           "ssim": round(1.0 if mse == 0 else ssim_frames(a, b), 6), "identical": mse == 0}
+    ta = float(np.mean(np.abs(np.diff(a, axis=0)))) if n > 1 else 0.0
+    tb = float(np.mean(np.abs(np.diff(b, axis=0)))) if n > 1 else 0.0
+    out["temporal_mad_change_pct"] = round(100 * (tb - ta) / max(ta, 1e-6), 2)
+    return out
 
 
 def temporal_stats(path) -> dict:
@@ -154,7 +233,13 @@ def run_one(folder: Path, case: int, engine: str, rep: int, a, extra) -> dict:
     if meta_p.is_file():
         meta = json.loads(meta_p.read_text(encoding="utf-8"))
         rec.update({k: meta.get(k) for k in ("total_seconds", "time_to_first_step", "step_seconds",
-                                             "peak_vram_alloc_gb", "attention", "video_encoder_used")})
+                                             "peak_vram_alloc_gb", "peak_vram_reserved_gb", "attention",
+                                             "video_encoder_used", "speed_profile", "fallbacks", "resolved",
+                                             "expert_release", "vae_runs", "streamer")})
+        fp8 = meta.get("fp8") or {}
+        rec["fp8"] = {k: fp8.get(k) for k in ("mode", "fp8_gemm", "bf16_fallback", "bf16_dequant", "reasons",
+                                               "fp8_share", "audit")} if fp8 else None
+        rec["attention_stats"] = meta.get("attention_stats")
     perf = Path(str(out.with_suffix("")) + ".perf.jsonl")
     if perf.is_file():
         for line in perf.read_text(encoding="utf-8").splitlines():
@@ -184,46 +269,145 @@ def run_one(folder: Path, case: int, engine: str, rep: int, a, extra) -> dict:
     return rec
 
 
-def compare(folder: Path) -> str:
+def _load_folder(folder: Path) -> list[dict]:
+    folder = Path(folder)
+    res = folder / "results.jsonl"
+    if not res.is_file():
+        return []
+    try:
+        settings = json.loads((folder / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        settings = {}
+    try:
+        prompt = (folder / "prompt.txt").read_text(encoding="utf-8").strip()
+    except OSError:
+        prompt = settings.get("prompt", "")
+    extra = [x for x in (settings.get("extra") or []) if x != "--"]
+    recs = []
+    for line in res.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        r = json.loads(line)
+        r["folder"] = str(folder)
+        r["label"] = r["engine"] + ("" if not extra else " " + " ".join(extra))
+        r["inputs"] = (r.get("width"), r.get("height"), r.get("frames"), settings.get("seed"),
+                       str(settings.get("image", "")).lower(), prompt, settings.get("fps"))
+        recs.append(r)
+    return recs
+
+
+def pick_reference(recs: list[dict], wanted: str = "") -> dict | None:
+    stable = [r for r in recs if r.get("stable") and r.get("rep", 1) == 1]
+    if wanted:
+        for r in stable:
+            if r["label"] == wanted or r["engine"] == wanted:
+                return r
+    for name in REFERENCE_ORDER:
+        for r in stable:
+            if r["label"] == name:          # the plain preset, no extra flags
+                return r
+    return stable[0] if stable else None
+
+
+def compare(folders, reference: str = "", out_folder: Path | None = None) -> str:
     import torch
 
-    recs = [json.loads(x) for x in (folder / "results.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
-    lines = ["# Nova video benchmark report", "", f"Folder: {folder}", "",
-             "All numbers in this report are MEASURED by this run unless a column says ESTIMATE.", "",
-             "| Case | Engine | Rep | OK | Total s | 1st step s | s/step | High s | Low s | VAE dec s | Peak alloc GiB | "
-             "Peak shared GiB | Peak RSS GiB | Temporal MAD |",
-             "|---|---|---:|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|"]
+    if isinstance(folders, (str, Path)):
+        folders = [folders]
+    folders = [Path(f) for f in folders]
+    out_folder = Path(out_folder or folders[0])
+    recs = []
+    for f in folders:
+        recs.extend(_load_folder(f))
+    labels = {}
+    for r in recs:
+        labels.setdefault(r["label"], set()).add(r["folder"])
+    for r in recs:
+        if len(folders) > 1 and len(labels[r["label"]]) > 1:
+            r["label"] = f"{r['label']} @{Path(r['folder']).name}"
+    lines = ["# Nova video benchmark report", "", "Folders: " + ", ".join(str(f) for f in folders), "",
+             "All numbers in this report are MEASURED by these runs unless a column says ESTIMATE. "
+             "Approximate engines: " + ", ".join(sorted(APPROXIMATE_ENGINES)) + ".", "",
+             "| Case | Engine | Rep | OK | Total s | 1st step s | s/step | High s | Low s | VAE enc s | VAE dec s | "
+             "Peak alloc GiB | Peak reserved GiB | Peak shared GiB | Peak RSS GiB | Temporal MAD |",
+             "|---|---|---:|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for r in recs:
         st = r.get("stages") or {}
         pk = r.get("peaks") or {}
-        lines.append(f"| {r['case']} {r['width']}x{r['height']}x{r['frames']} | {r['engine']} | {r['rep']} | "
+        lines.append(f"| {r['case']} {r['width']}x{r['height']}x{r['frames']} | {r['label']} | {r['rep']} | "
                      f"{'yes' if r.get('stable') else 'NO'} | {r.get('total_seconds')} | {r.get('time_to_first_step')} | "
                      f"{r.get('step_seconds')} | {r.get('high_expert_s')} | {r.get('low_expert_s')} | "
-                     f"{st.get('vae_decode')} | {r.get('peak_vram_alloc_gb')} | {pk.get('gpu_shared_gb')} | "
-                     f"{pk.get('rss_gb')} | {(r.get('temporal') or {}).get('temporal_mad')} |")
-    lines += ["", "## Baseline vs other engines (same case, rep 1)", "",
-              "| Case | Engine | Speedup (total) | Latent cos | Latent PSNR dB | Video PSNR dB | Temporal MAD change % |",
-              "|---|---|---:|---:|---:|---:|---:|"]
-    base = {r["case"]: r for r in recs if r["engine"] == "baseline" and r["rep"] == 1 and r.get("stable")}
+                     f"{st.get('vae_encode')} | {st.get('vae_decode')} | {r.get('peak_vram_alloc_gb')} | "
+                     f"{r.get('peak_vram_reserved_gb', '')} | {pk.get('gpu_shared_gb')} | {pk.get('rss_gb')} | "
+                     f"{(r.get('temporal') or {}).get('temporal_mad')} |")
+    groups = {}
     for r in recs:
-        b = base.get(r["case"])
-        if not b or r["engine"] == "baseline" or r["rep"] != 1 or not r.get("stable"):
+        groups.setdefault(r["inputs"], []).append(r)
+    lines += ["", "## Comparison against the reference (same inputs: size, frames, seed, image, prompt, fps)", "",
+              "Reference = 'baseline' if present, else 'optimized', else 'quality', else the first stable run "
+              "(override with --reference). Saved = reference total - run total (MEASURED wall time inside the "
+              "engine). Throughput = output frames per second of total time; denoise tokens*steps per second.", "",
+              "| Inputs | Reference | Engine | Total s | Saved s | Saved % | Speedup | Denoise tok*step/s | "
+              "Frames/s | SSIM | Video PSNR dB | Latent cos | Latent PSNR dB | Temporal MAD change % | Peak alloc GiB | "
+              "Peak RSS GiB |", "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    extras = []
+    for key, rows in groups.items():
+        ref = pick_reference(rows, reference)
+        if ref is None:
             continue
-        row = {}
-        try:
-            row.update(latent_metrics(torch.load(b["latents"]), torch.load(r["latents"])))
-        except Exception as error:
-            row["latent_error"] = str(error)
-        try:
-            row.update(video_metrics(b["out"], r["out"]))
-        except Exception as error:
-            row["video_error"] = str(error)
-        sp = (b.get("total_seconds") or 0) / r["total_seconds"] if r.get("total_seconds") else None
-        lines.append(f"| {r['case']} | {r['engine']} | {sp and round(sp, 3)} | {row.get('latent_cos') and round(row['latent_cos'], 6)} | "
-                     f"{row.get('latent_psnr_db') and round(row['latent_psnr_db'], 1)} | {row.get('video_psnr_db')} | "
-                     f"{row.get('temporal_mad_change_pct')} |")
+        w, h, f = key[0], key[1], key[2]
+        tokens = ((f - 1) // 4 + 1) * (h // 16) * (w // 16)
+        for r in rows:
+            if r is ref or r.get("rep", 1) != 1 or not r.get("stable") or not r.get("total_seconds"):
+                continue
+            row = {}
+            try:
+                row.update(latent_metrics(torch.load(ref["latents"]), torch.load(r["latents"])))
+            except Exception as error:
+                row["latent_error"] = str(error)
+            try:
+                row.update(quality_metrics(ref["out"], r["out"]))
+            except Exception as error:
+                row["video_error"] = str(error)
+            saved = (ref.get("total_seconds") or 0) - r["total_seconds"]
+            pct = 100 * saved / ref["total_seconds"] if ref.get("total_seconds") else None
+            sp = ref["total_seconds"] / r["total_seconds"] if ref.get("total_seconds") else None
+            den = (r.get("stages") or {}).get("denoise_total")
+            steps = len(r.get("step_seconds") or []) or 4
+            lines.append(
+                f"| {w}x{h}x{f} | {ref['label']} | {r['label']} | {r['total_seconds']} | {round(saved, 1)} | "
+                f"{pct is not None and round(pct, 1)} | {sp and round(sp, 3)} | "
+                f"{den and round(tokens * steps / den, 1)} | {round(f / r['total_seconds'], 4)} | {row.get('ssim')} | "
+                f"{row.get('video_psnr_db')} | {row.get('latent_cos') is not None and round(row['latent_cos'], 6)} | "
+                f"{row.get('latent_psnr_db') is not None and round(row['latent_psnr_db'], 1)} | "
+                f"{row.get('temporal_mad_change_pct')} | {r.get('peak_vram_alloc_gb')} | "
+                f"{(r.get('peaks') or {}).get('rss_gb')} |")
+            if row.get("latent_error") or row.get("video_error"):
+                extras.append(f"- {r['label']}: {row.get('latent_error') or ''} {row.get('video_error') or ''}")
+    lines += ["", "## Engine internals (MEASURED counters)", "",
+              "| Engine | Profile | FP8 GEMM | BF16 fallback (reasons) | FP8 kernel audit | Attention calls / fallbacks | "
+              "Streamer H2D GiB, resident | Expert release | VAE plans | Fallbacks |",
+              "|---|---|---:|---|---|---|---|---|---|---|"]
+    for r in recs:
+        fp8 = r.get("fp8") or {}
+        aud = fp8.get("audit") or {}
+        att = r.get("attention_stats") or {}
+        stm = r.get("streamer") or {}
+        stm_txt = "; ".join(f"{k}: {v.get('h2d_gib')} GiB, res {v.get('resident')}" for k, v in stm.items()) if stm else ""
+        rel = r.get("expert_release") or []
+        rel_txt = "; ".join(f"{x.get('when')}: +{x.get('ram_avail_gain_gb')} GB" for x in rel) if rel else ""
+        vae = r.get("vae_runs") or []
+        vae_txt = "; ".join(f"{v.get('kind')} {(v.get('plan') or {}).get('tile_h')}x{(v.get('plan') or {}).get('tile_w')}"
+                            f"/{(v.get('plan') or {}).get('tiles')}t" for v in vae) if vae else ""
+        lines.append(f"| {r['label']} | {r.get('speed_profile') or ''} | {fp8.get('fp8_gemm', '')} | "
+                     f"{fp8.get('bf16_fallback', '')} {fp8.get('reasons') or ''} | "
+                     f"{'' if not aud else ('FP8 kernel' if aud.get('fp8_tensor_core_kernel') else 'no FP8 kernel name')} | "
+                     f"{att.get('calls', '')} / {att.get('fallback_calls', '')} | {stm_txt} | {rel_txt} | {vae_txt} | "
+                     f"{len(r.get('fallbacks') or [])} |")
+    if extras:
+        lines += ["", "## Metric errors", ""] + extras
     text = "\n".join(lines) + "\n"
-    (folder / "REPORT.md").write_text(text, encoding="utf-8")
+    (out_folder / "REPORT.md").write_text(text, encoding="utf-8")
     return text
 
 
@@ -240,12 +424,16 @@ def main():
     p.add_argument("--fps", type=int, default=16)
     p.add_argument("--profile", default="light", choices=("light", "detailed"))
     p.add_argument("--python", default="", help="python.exe of an existing video env (skips uv)")
-    p.add_argument("--compare", default="", help="only rebuild REPORT.md of this bench folder")
+    p.add_argument("--compare", nargs="*", default=None,
+                   help="only rebuild REPORT.md of these bench folders (written into the first one)")
+    p.add_argument("--reference", default="", help="label of the reference engine (default: baseline > optimized)")
+    p.add_argument("--reference-dir", nargs="*", default=[],
+                   help="also compare against the runs in these earlier bench folders (same inputs only)")
     p.add_argument("--stop-on-failure", action="store_true")
     a, extra = p.parse_known_args()
     extra = [x for x in extra if x != "--"]
     if a.compare:
-        print(compare(Path(a.compare)))
+        print(compare([Path(x) for x in a.compare], a.reference))
         return
     import wan_video as wv
 
@@ -286,9 +474,9 @@ def main():
                     res.flush()
                     if not rec["stable"] and a.stop_on_failure:
                         print("Stopping: a run failed (see its .log)")
-                        print(compare(folder))
+                        print(compare([folder, *a.reference_dir], a.reference, folder))
                         return
-    print(compare(folder))
+    print(compare([folder, *a.reference_dir], a.reference, folder))
 
 
 if __name__ == "__main__":

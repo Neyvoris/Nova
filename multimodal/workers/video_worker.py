@@ -54,6 +54,10 @@ def run_job(job, api):
         argv += ["--steps", str(job["steps"])]
     if job.get("fp8_matmul"):
         argv += ["--fp8-matmul"]
+    if job.get("speed_profile"):                       # Round V11 (quality | balanced | turbo-fp8 | auto)
+        argv += ["--speed-profile", str(job["speed_profile"])]
+    if job.get("quality_pref"):
+        argv += ["--quality-pref", str(job["quality_pref"])]
     argv += [str(x) for x in (job.get("engine_args") or [])]
     args = wv.parse(argv)
     os.environ.setdefault("HF_HUB_OFFLINE", "1")

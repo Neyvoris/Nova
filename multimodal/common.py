@@ -62,6 +62,9 @@ DEFAULTS = {
               "resolution": 1024, "edit_resolution": 1024},
     "video": {"lightx2v": True, "frames": 81, "fps": 16, "steps": 4, "width": 832, "height": 480,
               "blocks_per_group": 1, "fp8_matmul": False,
+              # Round V11: quality (default, exact, unchanged) | balanced | turbo-fp8 (approximate) | auto;
+              # a request may override it with "speed_profile". quality_pref bounds the auto profile.
+              "speed_profile": "quality", "quality_pref": "exact",
               # Round V1-V10: extra tools\wan_video.py flags, e.g. ["--engine", "baseline"] or
               # ["--profile", "detailed"]; empty = optimized engine with light telemetry.
               "engine_args": [],

@@ -60,13 +60,20 @@ to keep Qwen4 loaded. Every wake costs one Qwen4 load, so the first reply after 
   a side CUDA stream, VAE on the GPU with tiling. Fallback `sequential`: the proven `test_omni.py` path.
 * **Wan:** umT5 encoder streamed then freed; only one expert in RAM at a time (High for the high-noise
   steps, then freed and Low loaded), each streamed block by block; FP8 weights stay exactly as published
-  (no requantisation), dequantised to BF16 per layer; VAE tiled. Peak RAM ≈ one expert (14.5 GB).
+  (no requantisation), dequantised to BF16 per layer; VAE tiled. Target peak RAM ≈ one expert (14.5 GB);
+  until Round V11 the high expert actually stayed in RAM until the end (31.6/31.8 GB measured), fixed by
+  `--expert-release gc|eager` (see VIDEO-ENGINE-V11-V15.md).
+* **Speed profiles (Round V11):** `video.speed_profile` in config.json or the job field `speed_profile`:
+  `quality` (default, exact, unchanged), `balanced` (custom weight streaming + cuDNN attention, exact
+  algorithms), `turbo-fp8` (+ FP8 tensor-core matmul, approximate), `auto` (controller, bounded by
+  `quality_pref`). Hermes models `...-balanced`, `...-turbo-fp8`, `...-auto`; the monitor has a selector.
 
 ## API (127.0.0.1:18800)
 
 `GET /v1/health /v1/status /v1/jobs /v1/jobs/<id> /v1/media /v1/media/<id> /v1/media/<id>/file`,
 `POST /v1/jobs {"kind": "image|edit|video|chain", "prompt", "images": [path|img-0001|last|data:|http],
-"aspect", "resolution", "frames", "fps", "seed", "quality": "turbo|full", "negative"}`,
+"aspect", "resolution", "frames", "fps", "seed", "quality": "turbo|full", "negative",
+"speed_profile": "quality|balanced|turbo-fp8|auto", "quality_pref": "exact|balanced|fast"}`,
 `POST /v1/jobs/<id>/cancel`, `POST /v1/text/restore|release`, `POST /v1/shutdown`.
 POSTs from browsers are accepted only from the dashboard and the Nova Monitor origins.
 

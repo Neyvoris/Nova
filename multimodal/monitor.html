@@ -109,6 +109,9 @@ form.new textarea { grid-column: 1 / -1; min-height: 54px; resize: vertical; }
         <select name="kind"><option value="image">Image</option><option value="edit">Edit (last image)</option>
           <option value="video">Animate (last image)</option><option value="chain">Text to video</option></select>
         <select name="quality"><option value="turbo">Turbo</option><option value="full">Full quality</option></select>
+        <select name="speed_profile" title="Video speed profile (Round V11)"><option value="">Video: config default</option>
+          <option value="quality">Quality (exact)</option><option value="balanced">Balanced (exact math)</option>
+          <option value="turbo-fp8">Turbo FP8 (approximate)</option><option value="auto">Auto (experimental)</option></select>
         <button type="submit">Queue</button>
         <textarea name="prompt" placeholder="Prompt, English or Russian" required></textarea>
       </form>
@@ -160,7 +163,8 @@ function renderCurrent(s) {
   const stage = (j.stage || "").split(": ").pop();
   const list = STAGES[part] || [];
   const at = list.indexOf(stage);
-  const pct = j.steps ? 100 * j.step / j.steps : 0;
+  const hbp = (j.heartbeat || {}).progress_pct;
+  const pct = hbp != null ? hbp : (j.steps ? 100 * j.step / j.steps : 0);
   $("current").innerHTML = `<h2>Current job</h2>
     <div style="display:flex;gap:10px;align-items:center">
       <b>${esc(j.kind)}</b><span class="muted num">${esc(j.id)}</span>
@@ -171,7 +175,8 @@ function renderCurrent(s) {
     <div class="prompt">${esc(j.prompt)}</div>
     <div class="progress"><div style="width:${pct}%"></div></div>
     <div class="num">${esc(j.stage)}${j.stage_detail ? ` · <span class="muted">${esc(j.stage_detail)}</span>` : ""}
-      ${j.steps ? ` · step ${j.step} of ${j.steps}` : ""} · elapsed ${dur(j.elapsed)} · ETA ${dur(j.eta)}</div>
+      ${j.steps ? ` · step ${j.step} of ${j.steps}` : ""} · elapsed ${dur(j.elapsed)} · ETA ${dur(j.eta)}${j.eta_err ? ` ± ${dur(j.eta_err)}` : ""}
+      ${j.speed_profile ? ` · profile ${esc(j.speed_profile)}` : ""}</div>
     <div class="pipeline">${list.map((x, i) => `<span class="stage ${i < at ? "done" : i === at ? "now" : ""}">${x.replace("_", " ")}</span>`).join("")}</div>
     ${renderHeartbeat(j)}
     ${j.frame_prompt && j.frame_prompt !== j.prompt ? `<div class="prompt">Scene by Qwen4: ${esc(j.frame_prompt)}<br>Motion: ${esc(j.motion_prompt)}</div>` : ""}`;
@@ -184,6 +189,10 @@ function renderHeartbeat(j) {
   const f = (v, d = 2) => v === undefined || v === null ? "–" : Number(v).toFixed(d);
   const warn = h.stalled || (h.gpu_shared_gb || 0) > 1.5 || (h._age_s || 0) > 60;
   const parts = [
+    h.profile ? `profile ${esc(h.profile)}${h.approximate ? " (approximate)" : ""}` : "",
+    h.progress_pct != null ? `${f(h.progress_pct, 0)} % done` : "",
+    h.vae_total ? `VAE ${h.vae_done ?? 0}/${h.vae_total} tiles·chunks${h.vae_eta_s != null ? ` (≈${dur(h.vae_eta_s)} left)` : ""}` : "",
+    h.eta_basis ? `ETA basis: ${esc(h.eta_basis)}` : "",
     h.blocks ? `block ${h.block ?? "–"} of ${h.blocks}` : "",
     h.expert ? `${esc(h.expert)} expert` : "",
     `VRAM alloc ${f(h.alloc_gb)} GiB · reserved ${f(h.reserved_gb)} · free ${f(h.dev_free_gb)}`,
@@ -197,8 +206,9 @@ function renderHeartbeat(j) {
     h.since_progress_s !== undefined ? `last progress ${dur(h.since_progress_s)} ago` : "",
   ].filter(Boolean);
   const flags = (h.flags || []).slice(-2).map(x => `<div style="color:var(--warn, #c80)">${esc(x)}</div>`).join("");
+  const opts = (h.optimizations || []).length ? `<div class="num muted">active: ${h.optimizations.map(esc).join(" · ")}</div>` : "";
   return `<div class="num muted" style="margin-top:6px;${warn ? "color:var(--warn, #c80)" : ""}">
-    ${h.stalled ? "<b>STALLED</b> · " : ""}${parts.join(" · ")}</div>${flags}`;
+    ${h.stalled ? "<b>STALLED</b> · " : ""}${parts.join(" · ")}</div>${opts}${flags}`;
 }
 
 function renderModels(s) {
@@ -279,6 +289,7 @@ $("newJob").addEventListener("submit", async ev => {
   ev.preventDefault();
   const f = new FormData(ev.target);
   const body = {kind: f.get("kind"), prompt: f.get("prompt"), quality: f.get("quality"), source: "monitor"};
+  if (f.get("speed_profile")) body.speed_profile = f.get("speed_profile");
   if (body.kind === "edit" || body.kind === "video") body.images = ["last"];
   try { await call("/v1/jobs", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}); ev.target.prompt.value = ""; }
   catch (e) { alert("Not queued: " + e.message); }
