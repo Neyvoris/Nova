@@ -90,6 +90,20 @@ Context up to 128K. See `docs/notes/` and `docs/long-context-benchmark.md`.
 - *Telemetry.* Every request records queue wait, load, prefill, first token and decode
   (`chat\logs\request_metrics.jsonl`). The monitor shows them in the "First-token latency" card.
 
+### Exact context cache and prefill (Round 11–15, `docs/notes/ROUND15-AUDIT.md`)
+
+- *Prompt-end checkpoint.* While a new prompt is read, the engine also keeps a checkpoint at the end of
+  the last user/tool turn. If the client sends the model's reply back in another form (reasoning
+  dropped, tool call re-serialised), only that reply is read again.
+- *Multi-point snapshots.* A saved chat keeps up to four checkpoints inside it; the bridge restores the
+  longest one whose text and tokens are an exact prefix of the new prompt. Recurrent (DeltaNet) state is
+  never cut: every point is a full copy taken at that position.
+- *Per-piece prefill.* Each piece of a prompt picks the small-batch or the tile path by its own length.
+- *Response modes.* `fast` / `balanced` / `deep` (`POST /nova/mode`): only the default for hidden
+  reasoning changes; a client's explicit choice always wins.
+- *Engine profile.* `chat\states\meta\engine-profile.json`; after a model swap the bridge logs what
+  changed.
+
 ## 3. Monitor (`monitor/`)
 
 A Python standard-library server with one HTML page on http://127.0.0.1:8765. It shows GPU load, VRAM,

@@ -1087,6 +1087,18 @@ extern "C" int nova_cuda_allocate(void* handle, std::size_t bytes, void** weight
     return allocation_result(cudaMalloc(weights, bytes));
 }
 
+// VRAM fallback (r10.5): change the free-VRAM reserve that nova_cuda_allocate
+// keeps. The Rust side lowers it to a floor for one prompt tile when a fixed
+// weight could not be made resident otherwise, then puts it back.
+extern "C" int nova_cuda_set_reserve(void* handle, std::size_t reserve) {
+    auto* work = static_cast<Workspace*>(handle);
+    if (work == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    work->reserve = reserve;
+    return cudaSuccess;
+}
+
 extern "C" void nova_cuda_free(int device, void* weights) {
     if (cudaSetDevice(device) == cudaSuccess) {
         cudaFree(weights);

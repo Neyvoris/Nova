@@ -148,7 +148,7 @@ METRICS_KEEP = int(os.environ.get("NOVA_METRICS_KEEP", "4"))
 # are never written; engine done-line fields are numbers or short enums.
 METRICS_TEXT_FIELDS = {"tail", "doing", "raw", "detail", "decode_steps"}
 METRICS_ENUMS = {"source", "reason", "phase", "engine", "spec", "spec_mode", "dflash", "prefill_mode",
-                 "priority", "reuse"}
+                 "priority", "reuse", "response_mode"}
 DEFAULT_SYSTEM = ("Ты Nova, локальный ассистент на компьютере пользователя. "
                   "Отвечай кратко и по делу, на языке последнего сообщения.")
 
@@ -930,6 +930,17 @@ class ChatMetrics:
             if self.active is not None and key not in self.active:
                 self.active[key] = round((now - self.received) * 1000, 1)
 
+    def stage(self, key, **fields):
+        """Round 15.2: a stage of the reply was reached (ms from the request's
+        arrival), e.g. the end of hidden reasoning or the start of a tool call."""
+        now = time.perf_counter()
+        with self.lock:
+            if self.active is not None and key not in self.active:
+                self.active[key] = round((now - self.received) * 1000, 1)
+                if self.first is not None:
+                    self.active[key.replace("_ms", "_after_first_ms")] = round((now - self.first) * 1000, 1)
+                self.active.update(fields)
+
     def _prefill(self, fields):
         if "prefill_ms" in fields:
             self.prefill_done_at = time.perf_counter()
@@ -1011,7 +1022,7 @@ class ChatMetrics:
                 # dflash_*, ctl_*, prefill_mode, prefill_new); keep every
                 # numeric/enum one for the history log.
                 for key, value in stats.items():
-                    if key.startswith(("spec_", "dflash", "ctl_", "prefill_", "prefetch", "ssd_", "p99")):
+                    if key.startswith(("spec_", "dflash", "ctl_", "prefill_", "prefetch", "ssd_", "p99", "prompt_ckpt")):
                         self.active.setdefault(key, value)
                 self.latest = {**self.active, "phase": "done", "finished_at": time.time(),
                                "decode_steps": list(self.steps)}
@@ -1280,6 +1291,9 @@ class Engine:
         fields = dict(p.split("=", 1) for p in reply.split()[2:] if "=" in p)
         info = {"text": self.last_text, "ids": self.last_ids, "used": time.time(),
                 "origin": PRIORITY_NAMES.get(self.origin, "interactive")}
+        points = self._snapshot_points(fields.get("points", "-"))
+        if points:
+            info["points"] = points
         if pin:
             info["pin"] = True
         (STATES / f"{name}.json").write_text(json.dumps(info, ensure_ascii=False), "utf-8")
@@ -1307,6 +1321,46 @@ class Engine:
         for suffix in (".state", ".json"):
             (STATES / f"{name}{suffix}").unlink(missing_ok=True)
 
+    def _snapshot_points(self, listed):
+        """Round 11: the engine stored these in-memory checkpoints (engine
+        positions) in the snapshot file. Keep the ones the bridge can map to
+        an exact prefix of the saved text: {"pos", "chars", "n"}."""
+        out = []
+        for item in (listed or "-").split(","):
+            try:
+                pos = int(item)
+            except ValueError:
+                continue
+            ck = next((c for c in self.ckpts if c["pos"] == pos), None)
+            if ck is None or not self.last_text.startswith(ck["text"]) \
+                    or list(self.last_ids[:len(ck["ids"])]) != list(ck["ids"]):
+                continue
+            out.append({"pos": pos, "chars": len(ck["text"]), "n": len(ck["ids"])})
+        return out
+
+    def can_load_points(self):
+        return getattr(self, "engine_info", {}).get("snap_points", "0") not in ("0", "")
+
+    def _snapshot_candidates(self, text):
+        """Round 11: every saved point this request continues exactly:
+        (tokens, name, engine pos or None for the whole snapshot, chars, n).
+        Only exact prefixes (text and token ids come from the same render)."""
+        out = []
+        points_ok = self.can_load_points()
+        for name, snap in self.snaps.items():
+            if text.startswith(snap["text"]):
+                out.append((media_count(snap["ids"]), name, None, len(snap["text"]), len(snap["ids"])))
+                continue
+            if not points_ok:
+                continue
+            for p in snap.get("points") or []:
+                chars, n = int(p.get("chars", 0)), int(p.get("n", 0))
+                if chars <= 0 or n <= 0 or chars > len(snap["text"]):
+                    continue
+                if text.startswith(snap["text"][:chars]):
+                    out.append((int(p["pos"]), name, int(p["pos"]), chars, n))
+        return out
+
     def _guarded(self, step, what):
         try:
             step()
@@ -1331,10 +1385,12 @@ class Engine:
             self._log_prefix_miss(text)
         started = time.perf_counter()
         ck = self._best_ckpt(text)
-        best = max((n for n, s in self.snaps.items() if text.startswith(s["text"])),
-                   key=lambda n: len(self.snaps[n]["text"]), default=None)
-        snap_tokens = media_count(self.snaps[best]["ids"]) if best else 0
+        cands = self._snapshot_candidates(text)
+        pick = max(cands, key=lambda c: (c[0], c[2] is None), default=None)
+        best = pick[1] if pick else None
+        snap_tokens = pick[0] if pick else 0
         timing["snapshot_search_ms"] = round((time.perf_counter() - started) * 1000, 2)
+        timing["snapshot_candidates"] = len(cands)
         if ck is not None and ck["pos"] + CKPT_MARGIN >= snap_tokens:
             # Leaving a long interactive chat for another one: keep it on disk.
             if (self.origin == INTERACTIVE and self.exact and not self.saved
@@ -1351,22 +1407,29 @@ class Engine:
         self._guarded(self._persist_current, "snapshot save")
         if time.perf_counter() - saving > 0.05:
             timing["snapshot_save_ms"] = round((time.perf_counter() - saving) * 1000, 1)
-        self._explain_snapshot_miss(text, best)
+        self._explain_snapshot_miss(text, best, pick)
         if best is None:
             timing["reuse"] = "none"
             return "", []
         snap = self.snaps[best]
+        point, chars, n = pick[2], pick[3], pick[4]
         loading = time.perf_counter()
-        reply = self._command(f"load {STATES / (best + '.state')}")
-        self.ckpts = []  # the engine drops its checkpoints on load
+        self.ckpts = []  # replaced by the points the engine lists after the load
+        command = f"load {STATES / (best + '.state')}" + (f" {point}" if point is not None else "")
+        reply = self._command(command, base=(snap["text"], snap["ids"]))
         if not reply.startswith("done"):
             log("snapshot load failed:", reply)
-            self._drop(best)
+            if point is None or "point" not in reply:
+                self._drop(best)
+            else:
+                # The whole file is fine; only this point could not be used.
+                snap["points"] = [p for p in snap.get("points") or [] if int(p.get("pos", -1)) != point]
             self.last_text, self.last_ids, self.exact, self.saved = "", [], True, True
+            self.ckpts = []
             timing["reuse"] = "none"
             return "", []
         timing["snapshot_restore_ms"] = round((time.perf_counter() - loading) * 1000, 1)
-        timing["reuse"] = "snapshot"
+        timing["reuse"] = "snapshot" if point is None else "snapshot_point"
         snap["used"] = time.time()
         try:
             (STATES / f"{best}.json").write_text(json.dumps(
@@ -1374,18 +1437,22 @@ class Engine:
                 ensure_ascii=False), "utf-8")
         except OSError:
             pass
-        self.last_text, self.last_ids = snap["text"], list(snap["ids"])
+        self.last_text, self.last_ids = snap["text"][:chars], list(snap["ids"][:n])
+        # A point load leaves the sequence shorter than the file: that state is
+        # not on disk as such (the file still holds it as a point).
         self.exact, self.saved = True, True
+        self.ckpts = [c for c in self.ckpts if self.last_text.startswith(c["text"])]
         self.origin = INTERACTIVE if snap.get("origin", "interactive") == "interactive" else BACKGROUND
-        log(f"snapshot loaded: {reply}")
+        log(f"snapshot loaded: {reply}" + (f" (point {point} of {len(snap['ids'])} saved tokens)"
+                                           if point is not None else ""))
         return self.last_text, self.last_ids
 
-    def _explain_snapshot_miss(self, text, best):
+    def _explain_snapshot_miss(self, text, best, pick=None):
         """Round 10.3: when a longer saved chat shares most of this request
-        but is not a prefix of it (so it cannot be loaded: the engine state
-        cannot be cut back), log where and in which turn they part. Only
-        exact prefixes are ever loaded."""
-        used = len(self.snaps[best]["text"]) if best else 0
+        but is not a prefix of it (so it cannot be loaded whole: the engine
+        state cannot be cut back), log where and in which turn they part.
+        Only exact prefixes (or, Round 11, exact stored points) are loaded."""
+        used = pick[3] if pick else (len(self.snaps[best]["text"]) if best else 0)
         closest, at = None, used
         for name, snap in self.snaps.items():
             other = snap["text"]
@@ -1663,6 +1730,9 @@ class Engine:
             self.im_end = self.tok.token_to_id("<|im_end|>")
             self.end_of_text = self.tok.token_to_id("<|endoftext|>")
             self.newline = self.tok.encode("\n", add_special_tokens=False).ids
+            # Round 15.2: stage telemetry (reasoning end, start of a tool call).
+            self.think_end = self.tok.token_to_id("</think>")
+            self.tool_start = self.tok.token_to_id("<tool_call>")
             env = dict(os.environ)
             env.setdefault("NOVA_CUDA_BUDGET_MIB", "6400")
             # VRAM overflow for experts RAM evicts (used 4+ times); prompt scratch
@@ -1705,6 +1775,7 @@ class Engine:
                 if line.startswith("ready"):
                     # Round 9: `ready ... engine=r9 spec=on spec_mode=lookup spec_len=4`
                     self.engine_info = dict(p.split("=", 1) for p in line.split()[1:] if "=" in p)
+                    self._guarded(lambda: record_engine_profile(self.engine_info, env), "engine profile")
                     # Older engines would answer an unknown command with an extra line.
                     self.can_cancel = self.engine_info.get("cancel") == "1"
                     break
@@ -1774,6 +1845,8 @@ class Engine:
         messages = [{**m, "role": "system"} if m.get("role") == "developer" else m for m in messages]
         if not messages or messages[0].get("role") != "system":
             messages = [{"role": "system", "content": DEFAULT_SYSTEM}] + list(messages)
+        stats = {"assistant_turns": 0, "assistant_raw_hits": 0, "client_reasoning_turns": 0}
+        self.render_stats = stats
         for i, m in enumerate(messages):
             role, content = m.get("role", "user"), m.get("content") or ""
             if isinstance(content, list):
@@ -1781,13 +1854,19 @@ class Engine:
             if i == 0 and tools:
                 content = (content + "\n\n" if content else "") + render_tools(tools)
             if role == "assistant":
+                stats["assistant_turns"] += 1
+                if m.get("reasoning_content") or m.get("reasoning"):
+                    stats["client_reasoning_turns"] += 1
                 calls = m.get("tool_calls") or []
                 tail = self.raw_turns.get(turn_key(content, calls))
                 if tail is None:
                     tail = self.raw_turns.get(loose_turn_key(content, calls))
                     if tail is not None:
                         log("assistant turn matched by its whitespace-insensitive key")
+                if tail is None:
+                    self._explain_turn_miss(content, calls, m)
                 if tail is not None:
+                    stats["assistant_raw_hits"] += 1
                     text += f"<|im_start|>assistant\n<think>{tail}<|im_end|>\n"
                     continue
                 body = content.strip()
@@ -1800,6 +1879,41 @@ class Engine:
         text += "<|im_start|>assistant\n"
         text += "<think>" if thinking else "<think></think>"
         return text
+
+    def _explain_turn_miss(self, content, calls, message):
+        """Round 11: an assistant turn the client sent back that does not map
+        to a sampled reply. When the same visible text was sampled here (so it
+        is our reply, changed on the way), log once what differs: the tool
+        calls (names, argument keys or values) or the text. The turn is then
+        rendered as the client sent it (never altered to hit the cache)."""
+        content_key = "\x1e" + " ".join((content or "").split())
+        seen = getattr(self, "_miss_logged", None)
+        if seen is None:
+            seen = self._miss_logged = set()
+        sig = hashlib.sha1((content_key + json.dumps([call_args(c) for c in calls], ensure_ascii=False,
+                                                     sort_keys=True, default=str)).encode()).hexdigest()
+        if sig in seen or len(content_key) < 8:
+            return
+        for key in reversed(list(self.raw_turns)):
+            if not (key == content_key or key.startswith(content_key + "\x1f")):
+                continue
+            seen.add(sig)
+            ours = key[len(content_key) + 1:] if "\x1f" in key[len(content_key):] else ""
+            try:
+                ours_calls = json.loads(ours) if ours else []
+            except ValueError:
+                ours_calls = []
+            theirs = [list(call_args(c)) for c in calls]
+            sent = [(n, sorted(a)) for n, a in ours_calls]
+            got = [(n, sorted(a)) for n, a in theirs]
+            if sent != got:
+                why = f"tool calls differ: sampled {sent} client {got}"
+            else:
+                diff = [f"{n}.{k}" for (n, a), (_, b) in zip(ours_calls, theirs) for k in a if _squash(a.get(k)) != _squash(b.get(k))]
+                why = f"tool-call argument values differ ({', '.join(diff[:6]) or 'formatting'})"
+            extra = [k for k in message if k not in ("role", "content", "tool_calls")]
+            log(f"assistant turn not matched: {why}; client fields {extra}. The prefix after it is re-read.")
+            return
 
     def encode(self, text):
         # Reuse the exact token ids of the previous turn (incl. the sampled
@@ -1910,6 +2024,7 @@ class Engine:
             started = time.perf_counter()
             text = self.render(messages, thinking, tools)
             timing["prompt_render_ms"] = round((time.perf_counter() - started) * 1000, 2)
+            timing.update(getattr(self, "render_stats", {}) or {})
             self._fingerprint(messages, tools)
             matching = time.perf_counter()
             base_text, base_ids = self._plan(text, timing)
@@ -1999,6 +2114,9 @@ class Engine:
     def _read_answer(self, text, ids, raw, priority=INTERACTIVE):
         out: list[int] = []
         shown = ""
+        # Round 15.2: where the time before the first visible word goes.
+        thinking = text.endswith("<think>")
+        stage = {"reasoning": thinking, "tool": False}
         stream = StreamDecoder(self.tok, not raw)
         while True:
             line = self.proc.stdout.readline()
@@ -2014,6 +2132,12 @@ class Engine:
             elif line.startswith("tok "):
                 token = int(line[4:])
                 self.metrics.token(token not in (self.im_end, self.end_of_text))
+                if stage["reasoning"] and token == getattr(self, "think_end", None):
+                    stage["reasoning"] = False
+                    self.metrics.stage("reasoning_end_ms", reasoning_tokens=len(out) + 1)
+                elif not stage["tool"] and token == getattr(self, "tool_start", None):
+                    stage["tool"] = True
+                    self.metrics.stage("tool_call_start_ms", tool_call_tokens_before=len(out))
                 if token == self.im_end or (raw and token == self.end_of_text):
                     continue
                 out.append(token)
@@ -2076,6 +2200,85 @@ class ClientGone(RuntimeError):
 
 class Preempted(RuntimeError):
     """A background request gave way to an interactive one."""
+
+
+# ---------------------------------------------------------------- Round 15.3 engine profile
+
+PROFILE_FILE = STATES / "meta" / "engine-profile.json"
+
+
+def engine_profile(info, env):
+    """What a restored engine must match to reuse the saved chats exactly:
+    build, model, context, runtime switches (NOVA_*), speculative mode,
+    response mode. Written at every engine start."""
+    switches = {k: v for k, v in sorted((env or {}).items())
+                if k.startswith("NOVA_") and not k.startswith(("NOVA_RESTORE_STARTED", "NOVA_LIFECYCLE"))}
+    return {"engine": str(ENGINE), "engine_version": info.get("engine"), "model": str(MODEL),
+            "context": CONTEXT, "spec_mode": info.get("spec_mode"), "dflash": info.get("dflash"),
+            "checkpoints": info.get("ckpt"), "snap_points": info.get("snap_points"),
+            "response_mode": load_mode(), "switches": switches}
+
+
+def record_engine_profile(info, env):
+    """Round 15.3: after a model swap (Wan / Qwen Image) the text engine comes
+    back with the same profile. Log what changed since the last start, so a
+    different build or setting is visible (saved chats are only reused when
+    the engine accepts them: an exact state file of the same model and layout)."""
+    now = engine_profile(info, env)
+    try:
+        before = json.loads(PROFILE_FILE.read_text("utf-8"))
+    except (OSError, ValueError):
+        before = None
+    if before:
+        changed = [k for k in now if k != "switches" and before.get(k) != now.get(k)]
+        sw_b, sw_n = before.get("switches") or {}, now["switches"]
+        changed += [f"{k}={sw_b.get(k)}->{sw_n.get(k)}" for k in sorted(set(sw_b) | set(sw_n))
+                    if sw_b.get(k) != sw_n.get(k)]
+        if changed:
+            log(f"engine profile changed since the last start: {', '.join(changed[:20])}")
+    PROFILE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PROFILE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({**now, "started_at": time.time()}, ensure_ascii=False, indent=1), "utf-8")
+    os.replace(tmp, PROFILE_FILE)
+
+
+# ---------------------------------------------------------------- Round 15.2 response modes
+
+RESPONSE_MODES = ("fast", "balanced", "deep")
+MODE_FILE = STATES / "meta" / "response-mode.json"  # not *.json in STATES: those are snapshot records
+
+
+def load_mode():
+    """The user's response mode, kept across restarts (default balanced)."""
+    try:
+        mode = json.loads(MODE_FILE.read_text("utf-8")).get("mode", "balanced")
+    except (OSError, ValueError, AttributeError):
+        mode = os.environ.get("NOVA_RESPONSE_MODE", "balanced")
+    return mode if mode in RESPONSE_MODES else "balanced"
+
+
+def save_mode(mode):
+    if mode not in RESPONSE_MODES:
+        raise ValueError(f"mode must be one of {', '.join(RESPONSE_MODES)}")
+    MODE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = MODE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"mode": mode, "set_at": time.time()}), "utf-8")
+    os.replace(tmp, MODE_FILE)
+
+
+def apply_mode(mode, thinking, explicit):
+    """-> thinking on/off for this request. The client's own explicit choice
+    (enable_thinking / reasoning effort) always wins; the mode only fills in
+    the default: fast = no hidden reasoning, deep = reasoning on, balanced =
+    the bridge default (NOVA_API_THINKING). Nothing else changes (same model,
+    same sampling, same context)."""
+    if explicit:
+        return thinking
+    if mode == "fast":
+        return False
+    if mode == "deep":
+        return True
+    return thinking
 
 
 def request_priority(headers, body, messages):
@@ -2187,6 +2390,7 @@ class Handler(BaseHTTPRequestHandler):
                 state["load_ms"] = e.timings["engine_load_ms"]
             if metrics:
                 pid = e.proc.pid if e.proc is not None and e.proc.poll() is None else None
+                state.update(response_mode=load_mode())
                 state.update(pid=pid, executable=ENGINE.name, engine_path=str(ENGINE),
                              engine_info=getattr(e, "engine_info", {}), **e.metrics.snapshot())
                 state.update(timings={k: v for k, v in e.timings.items()}, prepare=dict(e.prepare),
@@ -2196,6 +2400,8 @@ class Handler(BaseHTTPRequestHandler):
                                        "saved": e.saved,
                                        "main_chat_tokens": media_count(e.fg["ids"]) if e.fg else 0})
             self._json(200, state)
+        elif self.path.split("?", 1)[0] == "/nova/mode":
+            self._json(200, {"mode": load_mode(), "modes": list(RESPONSE_MODES)})
         elif self.path.startswith("/v1/models"):
             self._json(200, {"object": "list", "data": [{
                 "id": MODEL_NAME, "object": "model", "owned_by": "nova", "created": 0,
@@ -2228,6 +2434,16 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"stopping": True})
             threading.Thread(target=stop_server, args=(self.server,), daemon=True).start()
             return None
+        if self.path == "/nova/mode":
+            origin = self.headers.get("Origin")
+            if origin and origin not in (f"http://127.0.0.1:{MONITOR_PORT}", f"http://localhost:{MONITOR_PORT}"):
+                return self._json(403, {"error": "not from a web page"})
+            try:
+                save_mode(str(body.get("mode", "")).lower())
+            except ValueError as error:
+                return self._json(400, {"error": str(error)})
+            log(f"response mode: {load_mode()}")
+            return self._json(200, {"mode": load_mode()})
         if self.path.startswith("/nova/chat"):
             return self._nova(body)
         if self.path.startswith("/v1/chat/completions"):
@@ -2297,12 +2513,17 @@ class Handler(BaseHTTPRequestHandler):
         tools = body.get("tools") or None
         kwargs = body.get("chat_template_kwargs") or {}
         effort = body.get("reasoning_effort") or (body.get("reasoning") or {}).get("effort")
+        explicit = True
         if "enable_thinking" in kwargs:
             thinking = bool(kwargs["enable_thinking"])
         elif effort:
             thinking = effort not in ("off", "none", "minimal")
         else:
             thinking = os.environ.get("NOVA_API_THINKING", "0") == "1"
+            explicit = False
+        mode = str(body.get("nova_mode") or self.headers.get("X-Nova-Mode") or load_mode()).lower()
+        mode = mode if mode in RESPONSE_MODES else "balanced"
+        thinking = apply_mode(mode, thinking, explicit)
         max_tokens = body.get("max_tokens") or body.get("max_completion_tokens") or API_MAX_TOKENS
         temperature = body.get("temperature")
         temperature = 0.7 if temperature is None else temperature
@@ -2312,6 +2533,8 @@ class Handler(BaseHTTPRequestHandler):
         messages = body.get("messages", [])
         priority = request_priority(self.headers, body, messages)
         timing = self._timing()
+        timing["response_mode"] = mode
+        timing["thinking"] = bool(thinking)
 
         def run():
             return ENGINE_STATE.chat(messages, max_tokens, temperature, thinking,

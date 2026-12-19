@@ -37,6 +37,31 @@ pub(super) struct Mark {
     partial_sum: [f32; INDEX_WIDTH],
 }
 
+impl Mark {
+    /// Round 11: a mark inside a multi-point snapshot file.
+    pub(super) fn write(&self, out: &mut dyn std::io::Write) -> io::Result<()> {
+        use super::snapshot::{put_f32s, put_u64};
+        put_u64(out, self.keys as u64)?;
+        put_u64(out, self.values as u64)?;
+        put_u64(out, self.pools as u64)?;
+        put_f32s(out, &self.partial_sum)
+    }
+
+    pub(super) fn read(input: &mut dyn std::io::Read) -> io::Result<Self> {
+        use super::snapshot::{bad, get_f32s, get_u64};
+        let keys = get_u64(input)? as usize;
+        let values = get_u64(input)? as usize;
+        let pools = get_u64(input)? as usize;
+        let partial = get_f32s(input)?;
+        if partial.len() != INDEX_WIDTH {
+            return Err(bad("attention mark shape"));
+        }
+        let mut partial_sum = [0.0; INDEX_WIDTH];
+        partial_sum.copy_from_slice(&partial);
+        Ok(Self { keys, values, pools, partial_sum })
+    }
+}
+
 pub(super) struct Scratch {
     query_gate: Vec<f32>,
     output: Vec<f32>,
@@ -141,6 +166,12 @@ impl State {
             pools: self.pools.len(),
             partial_sum: self.partial_sum,
         }
+    }
+
+    /// Round 11: true when `mark` lies inside this cache (restoring it only
+    /// truncates). A mark read from a snapshot file is checked before use.
+    pub(super) fn fits(&self, mark: &Mark) -> bool {
+        mark.keys <= self.keys.len() && mark.values <= self.values.len() && mark.pools <= self.pools.len()
     }
 
     /// Round 9: return to a state recorded by `mark` (only ever shrinks).
@@ -1020,6 +1051,23 @@ impl Rope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mark_fits_only_inside_the_cache() {
+        let mut state = State::new();
+        state.keys = vec![1.0; 8];
+        state.values = vec![1.0; 8];
+        state.pools = vec![1.0; 2];
+        let mark = state.mark();
+        assert!(state.fits(&mark));
+        let mut bytes = Vec::new();
+        mark.write(&mut bytes).unwrap();
+        let back = Mark::read(&mut bytes.as_slice()).unwrap();
+        assert!(state.fits(&back));
+        state.restore(&Mark { keys: 4, values: 4, pools: 1, partial_sum: back.partial_sum });
+        // The original mark now lies past the shortened cache.
+        assert!(!state.fits(&back));
+    }
 
     #[test]
     fn pool_selection_includes_tail_beyond_the_budget() {

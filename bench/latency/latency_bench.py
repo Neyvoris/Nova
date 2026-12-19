@@ -13,6 +13,10 @@ Scenarios (all by default; pick with --only a,b,...):
             pattern): the next turn must come back without a full re-read;
             then a user turn while a review runs (the review gives way)
   prefix    system prefix reuse: a new chat with the same long system prompt
+  resend    Round 11 incident replay: a long chat, a side request with another
+            system prompt (saves and leaves it), then the chat comes back with its
+            last assistant turn in another form (as Hermes sent it on 2026-12-19);
+            r15 should load the stored point before that turn (reuse=snapshot_point)
   restore   snapshot restoration: stop Nova, start it again, continue the chat
   swap      model swapping through the media controller (127.0.0.1:18800):
             release the text model, restore it, continue the chat
@@ -36,7 +40,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 RUNS = pathlib.Path(__file__).resolve().parent / "runs"
 BRIDGE = os.environ.get("NOVA_BENCH_URL", "http://127.0.0.1:18790")  # a dry run against a test bridge
 MEDIA = "http://127.0.0.1:18800"
-ALL = ["cold", "second", "short", "long", "review", "prefix", "restore", "swap", "media"]
+ALL = ["cold", "second", "short", "long", "review", "prefix", "resend", "restore", "swap", "media"]
 results = []
 
 
@@ -256,6 +260,18 @@ def main():
         print("[prefix] new chat with the same system prompt")
         other = [{"role": "system", "content": long_system()}]
         turn("prefix", "new chat, same system prompt", "Hi! Quick question about skill 3.", msgs=other)
+    if "resend" in todo:
+        print("[resend] side request, then the last reply comes back in another form (Round 11)")
+        base = long_chat if len(long_chat) > 1 else chat
+        if base is long_chat and len(long_chat) == 1:
+            turn("resend", "new chat, ~20K system prompt", "Hello, what can you do?", msgs=long_chat)
+        turn("resend", "a turn to build on", "Give me three short tips about skill 5.", msgs=base)
+        ask("resend", "side request (other system prompt)",
+            [{"role": "system", "content": "You name chat sessions. Reply with a short title."},
+             {"role": "user", "content": "Tips about skills"}], max_tokens=12)
+        base[-1]["content"] = (base[-1]["content"] or "").strip() + "\n"   # the client re-renders the reply
+        base[-1]["content"] = base[-1]["content"].replace("\n", " ").strip() + " (as stored by the client)"
+        turn("resend", "back to the chat, last reply re-rendered", "Thanks, and one more tip?", msgs=base)
     if "restore" in todo:
         print("[restore] stop and start again, continue the chat")
         stop_nova()

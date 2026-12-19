@@ -1,7 +1,7 @@
 //! CPU mixer projections using the same weights across a bounded token tile.
 
 mod grouped;
-pub(super) use grouped::ExpertTile;
+pub(super) use grouped::{vram_unavailable, ExpertTile};
 
 use super::{reader::Reader, silu, Mixer, EPS, RANK, STREAMS, WIDE, WIDTH};
 use crate::{
@@ -143,5 +143,197 @@ impl Scratch {
             hidden: &self.hidden[lane],
             inject: self.inject[lane],
         }
+    }
+}
+
+/// r10.5 VRAM fallback: which rung to try after a prompt tile ran out of
+/// VRAM. The order keeps the math of the normal path as long as it can:
+/// 1. `Relieve`: the same tile again after routed experts and the prompt
+///    scratch went back to the driver (same kernels, same tile).
+/// 2. `Smaller`: halve the tile, down to the minimum (the GPU tile kernels
+///    compute every token's row on its own; see VRAM-FALLBACK.md).
+/// 3. `Floor`: the minimum tile with the reserve lowered to its floor.
+/// 4. `Cpu`: the rest of the prompt on the CPU prompt path (different
+///    kernels, so rounding can differ), only when no DeltaNet state of the
+///    sequence lives on the GPU yet.
+/// 5. `Fail`: report the error (the request fails, the engine recovers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Rung {
+    Relieve,
+    Smaller(usize),
+    Floor,
+    Cpu,
+    Fail,
+}
+
+/// One tile's way down the ladder.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Attempt {
+    pub tokens: usize,
+    relieved: bool,
+    pub floor: bool,
+}
+
+impl Attempt {
+    pub(super) fn new(tokens: usize) -> Self {
+        Self { tokens, relieved: false, floor: false }
+    }
+}
+
+/// Tile size policy and counters of the VRAM fallback.
+#[derive(Debug)]
+pub(super) struct TileLadder {
+    pub enabled: bool,
+    max: usize,
+    pub min: usize,
+    /// Largest tile tried next; halved by `Smaller`, doubled back at the
+    /// start of each prompt that follows a prompt without VRAM trouble.
+    pub cap: usize,
+    eventful: bool,
+    pub counters: super::PrefillFallback,
+}
+
+impl TileLadder {
+    pub(super) fn new(enabled: bool, max: usize, min: usize) -> Self {
+        let min = min.clamp(2, max.max(2));
+        Self {
+            enabled,
+            max,
+            min,
+            cap: max,
+            eventful: false,
+            counters: super::PrefillFallback { tile_cap: max, ..Default::default() },
+        }
+    }
+
+    pub(super) fn from_env(max: usize) -> Self {
+        let min = std::env::var("NOVA_PREFILL_MIN_TILE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(256);
+        let enabled = std::env::var("NOVA_PREFILL_FALLBACK").map_or(true, |v| v != "0");
+        Self::new(enabled, max, min)
+    }
+
+    /// A new prompt: grow the cap back after a prompt that had no trouble.
+    pub(super) fn begin_prompt(&mut self) {
+        if !self.eventful {
+            self.cap = (self.cap * 2).min(self.max);
+        }
+        self.eventful = false;
+        self.counters.tile_cap = self.cap;
+    }
+
+    /// Tokens in the next tile.
+    pub(super) fn tile_len(&self, batch: usize, rest: usize) -> usize {
+        if self.enabled {
+            rest.min(batch.min(self.cap))
+        } else {
+            rest.min(batch)
+        }
+    }
+
+    /// The next rung after `attempt` failed. `can_shrink` is false when the
+    /// failure was a preflight (tile size does not change the weights), and
+    /// `cpu_ok` when the CPU prompt path can take over the sequence.
+    pub(super) fn next(&mut self, attempt: &mut Attempt, can_shrink: bool, cpu_ok: bool) -> Rung {
+        self.eventful = true;
+        let rung = if !attempt.relieved {
+            attempt.relieved = true;
+            Rung::Relieve
+        } else if can_shrink && attempt.tokens > self.min {
+            attempt.tokens = (attempt.tokens / 2).max(self.min);
+            self.cap = attempt.tokens;
+            self.counters.halvings += 1;
+            Rung::Smaller(attempt.tokens)
+        } else if !attempt.floor {
+            attempt.floor = true;
+            self.counters.floor_tiles += 1;
+            Rung::Floor
+        } else if cpu_ok {
+            self.counters.cpu_fallbacks += 1;
+            Rung::Cpu
+        } else {
+            self.counters.failures += 1;
+            Rung::Fail
+        };
+        if rung != Rung::Fail {
+            self.counters.retries += 1;
+        }
+        self.counters.tile_cap = self.cap;
+        if self.counters.smallest_tile == 0 || attempt.tokens < self.counters.smallest_tile {
+            self.counters.smallest_tile = attempt.tokens;
+        }
+        rung
+    }
+}
+
+#[cfg(test)]
+mod ladder_tests {
+    use super::*;
+
+    #[test]
+    fn ladder_relieves_then_halves_to_the_minimum_then_floor_then_cpu() {
+        let mut ladder = TileLadder::new(true, 4096, 256);
+        let mut attempt = Attempt::new(4096);
+        let mut rungs = Vec::new();
+        loop {
+            let rung = ladder.next(&mut attempt, true, true);
+            rungs.push(rung);
+            if matches!(rung, Rung::Cpu | Rung::Fail) {
+                break;
+            }
+        }
+        assert_eq!(
+            rungs,
+            [
+                Rung::Relieve,
+                Rung::Smaller(2048),
+                Rung::Smaller(1024),
+                Rung::Smaller(512),
+                Rung::Smaller(256),
+                Rung::Floor,
+                Rung::Cpu,
+            ]
+        );
+        assert_eq!(ladder.cap, 256);
+        assert_eq!(ladder.counters.smallest_tile, 256);
+        assert_eq!(ladder.counters.cpu_fallbacks, 1);
+        // The cap stays small for the rest of this prompt.
+        assert_eq!(ladder.tile_len(4096, 10_000), 256);
+        // A prompt without trouble after a troubled one keeps it; the one
+        // after that starts doubling it back.
+        ladder.begin_prompt();
+        assert_eq!(ladder.cap, 256);
+        ladder.begin_prompt();
+        assert_eq!(ladder.cap, 512);
+        for _ in 0..8 {
+            ladder.begin_prompt();
+        }
+        assert_eq!(ladder.cap, 4096);
+    }
+
+    #[test]
+    fn ladder_without_cpu_fails_and_preflight_never_shrinks() {
+        let mut ladder = TileLadder::new(true, 4096, 128);
+        let mut attempt = Attempt::new(1500);
+        assert_eq!(ladder.next(&mut attempt, false, false), Rung::Relieve);
+        assert_eq!(ladder.next(&mut attempt, false, false), Rung::Floor);
+        assert_eq!(ladder.next(&mut attempt, false, false), Rung::Fail);
+        assert_eq!(ladder.cap, 4096);
+        assert_eq!(ladder.counters.failures, 1);
+        // An odd tile halves to the minimum, not below it.
+        let mut attempt = Attempt::new(300);
+        ladder.next(&mut attempt, true, false);
+        assert_eq!(ladder.next(&mut attempt, true, false), Rung::Smaller(150));
+        assert_eq!(ladder.next(&mut attempt, true, false), Rung::Smaller(128));
+        assert_eq!(ladder.next(&mut attempt, true, false), Rung::Floor);
+    }
+
+    #[test]
+    fn disabled_ladder_keeps_the_batch() {
+        let ladder = TileLadder::new(false, 4096, 256);
+        assert_eq!(ladder.tile_len(4096, 9000), 4096);
+        assert_eq!(ladder.tile_len(4096, 100), 100);
     }
 }

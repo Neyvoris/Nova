@@ -101,6 +101,112 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// r10.5: a prompt tile call ran out of VRAM before it wrote anything.
+    /// With the VRAM fallback on, CUDA stays usable (the prompt is rewound
+    /// and retried); any other error still turns the GPU off.
+    #[cfg(feature = "cuda")]
+    fn drop_cuda_unless_oom(&mut self, error: &io::Error) {
+        if error.kind() != io::ErrorKind::OutOfMemory || !super::cuda::prefill_fallback_enabled() {
+            self.cuda = None;
+        }
+    }
+
+    /// r10.5: close a prompt that failed (scratch back, allocations resumed).
+    pub(super) fn abort_prefill(&mut self) {
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = &mut self.cuda {
+            cuda.abort_prefill();
+        }
+    }
+
+    /// r10.5: free VRAM above the reserve (None without a GPU).
+    pub(super) fn vram_above_reserve(&self) -> Option<i64> {
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = &self.cuda {
+            return cuda.free_above_reserve();
+        }
+        None
+    }
+
+    /// r10.5: free routed experts and the prompt scratch before a retry.
+    pub(super) fn prefill_relieve(&mut self, want_above_reserve: usize) {
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = &mut self.cuda {
+            cuda.prefill_relieve(want_above_reserve);
+        }
+        let _ = want_above_reserve;
+    }
+
+    /// r10.5: allocations of the next tile may go down to the reserve floor.
+    pub(super) fn prefill_floor(&mut self, on: bool) -> bool {
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = &mut self.cuda {
+            return cuda.set_floor(on);
+        }
+        let _ = on;
+        false
+    }
+
+    /// r10.5 preflight: make every fixed GPU matrix a prompt tile uses
+    /// resident before the tile changes state. Ok(true) without a GPU or
+    /// when all fit; Ok(false) names nothing changed in the sequence.
+    pub(super) fn preflight_prefill_gpu(&mut self) -> io::Result<bool> {
+        #[cfg(feature = "cuda")]
+        if self.cuda.is_some() {
+            for block in 0..exp::BLOCK_COUNT {
+                let mut names: Vec<String> = Vec::with_capacity(20);
+                for part in ["attn", "ffn"] {
+                    for kind in ["norm", "down_inject", "up"] {
+                        names.push(format!("hc_{part}_{kind}.weight"));
+                    }
+                }
+                let specific: &[&str] = if exp::full_attention(block) {
+                    &[
+                        "attn_q.weight",
+                        "attn_k.weight",
+                        "attn_v.weight",
+                        "indexer.k_proj.weight",
+                        "indexer.q_proj.weight",
+                        "attn_output.weight",
+                    ]
+                } else {
+                    &[
+                        "attn_qkv_gate.weight",
+                        "ssm_beta_alpha.weight",
+                        "ssm_conv1d.weight",
+                        "ssm_a",
+                        "ssm_dt.bias",
+                        "ssm_norm.weight",
+                        "ssm_out.weight",
+                    ]
+                };
+                names.extend(specific.iter().map(|name| (*name).to_string()));
+                names.extend(
+                    [
+                        "ffn_gate_inp.weight",
+                        "ffn_gate_inp_shexp.weight",
+                        "ffn_gate_shexp.weight",
+                        "ffn_up_shexp.weight",
+                        "ffn_down_shexp.weight",
+                    ]
+                    .iter()
+                    .map(|name| (*name).to_string()),
+                );
+                let mut requests = Vec::with_capacity(names.len());
+                for name in &names {
+                    requests.push(projection(self.model, self.layer(block, name)?, None)?);
+                }
+                let cuda = self.cuda.as_mut().expect("checked above");
+                let fits = cuda.ensure_prefill(self.model, &requests, &mut self.scratch);
+                if !fits.inspect_err(|error| self.drop_cuda_unless_oom(error))? {
+                    eprintln!("cuda vram: prompt preflight: block {block} weights do not fit in VRAM");
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     #[cfg(feature = "cuda")]
     pub(super) fn begin_token(&mut self) {
         if let Some(cuda) = &mut self.cuda {
@@ -726,7 +832,7 @@ impl<'a> Reader<'a> {
             let result = cuda.mixer_tile(
                 self.model, &mixer, tokens, eps, streams, hidden, inject, &mut self.scratch,
             );
-            return result.inspect_err(|_| self.cuda = None);
+            return result.inspect_err(|error| self.drop_cuda_unless_oom(error));
         }
         let _ = (block, part, tokens, eps, streams, hidden, inject);
         Ok(false)
@@ -769,7 +875,7 @@ impl<'a> Reader<'a> {
                 self.model, &attn, &delta, &ffn, block, cursor, tokens, eps, streams, hidden,
                 inject, &mut self.scratch, verify,
             );
-            return result.inspect_err(|_| self.cuda = None);
+            return result.inspect_err(|error| self.drop_cuda_unless_oom(error));
         }
         let _ = (block, cursor, tokens, eps, streams, hidden, inject, verify);
         Ok(false)
@@ -808,7 +914,7 @@ impl<'a> Reader<'a> {
                 self.model, &requests, router_rows, middle, tokens, input, logits, shared_gate,
                 shared_out, &mut self.scratch,
             );
-            return result.inspect_err(|_| self.cuda = None);
+            return result.inspect_err(|error| self.drop_cuda_unless_oom(error));
         }
         let _ = (block, tokens, input, logits, shared_gate, shared_out);
         Ok(false)
@@ -832,7 +938,7 @@ impl<'a> Reader<'a> {
             let cuda = self.cuda.as_mut().expect("checked above");
             let result =
                 cuda.project_tile(self.model, &requests, tokens, input, output, &mut self.scratch);
-            return result.inspect_err(|_| self.cuda = None);
+            return result.inspect_err(|error| self.drop_cuda_unless_oom(error));
         }
         let _ = (tensors, tokens, input, output);
         Ok(false)
@@ -932,7 +1038,7 @@ impl<'a> Reader<'a> {
                 staged,
                 output,
             );
-            return result.inspect_err(|_| self.cuda = None);
+            return result.inspect_err(|error| self.drop_cuda_unless_oom(error));
         }
         let _ = (tokens, input, groups, lanes, mix, staged, output);
         Ok(false)
@@ -991,7 +1097,7 @@ impl<'a> Reader<'a> {
                 self.model, &out, tokens, keys, values, query_gate, selection, counts, output,
                 &mut self.scratch,
             );
-            return result.inspect_err(|_| self.cuda = None);
+            return result.inspect_err(|error| self.drop_cuda_unless_oom(error));
         }
         let _ = (block, tokens, keys, values, query_gate, selection, counts, output);
         Ok(false)

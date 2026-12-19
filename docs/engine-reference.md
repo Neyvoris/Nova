@@ -179,6 +179,13 @@ All variables are optional. "Set" means the variable is present with any value.
 | `NOVA_NO_FUSED_MIXER` | unset | If set, the fused GPU DeltaNet mixer is turned off |
 | `NOVA_BENCH_KEEP_PREFIX` | off | `1` keeps the prompt and accepts token IDs on stdin (`long_context`) |
 | `NOVA_BENCH_LOGITS_DIR` | unset | Folder where `logits-<round>.f32le` is written (`long_context`) |
+| `NOVA_CHECKPOINTS` | `4` | In-memory checkpoints kept by `nova_serve` (earliest + newest; `0` turns all checkpoints off) |
+| `NOVA_PROMPT_CHECKPOINT` | on | `0`: no checkpoint at the end of the last user/tool turn inside a new prompt (Round 11) |
+| `NOVA_PROMPT_CHECKPOINT_MIN` | `256` | Prompt-end checkpoints only at positions ≥ this |
+| `NOVA_SNAPSHOT_POINTS` | `4` | Checkpoints stored inside a saved snapshot (`load <file> <pos>` restores one exactly); `0` = whole snapshots only |
+| `NOVA_PREFILL_PIECEWISE` | on | `0`: one prefill path for the whole prompt instead of choosing per piece (Round 12) |
+| `NOVA_INCREMENTAL_PREFILL` | unset | `auto` = short-prompt threshold from measured costs; a number = fixed threshold; `0` = never |
+| `NOVA_PIN_ATTENTION` | off | `1` page-locks the packed K/V rows uploaded for GPU decode attention (experimental, Round 15) |
 | `NOVA_MONITOR_PORT` | `8765` | Monitor server port |
 | `NOVA_MONITOR_HZ` | `10` | Monitor sample rate |
 

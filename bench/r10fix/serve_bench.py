@@ -35,7 +35,7 @@ R10 = dict(R9, NOVA_RAM_SHADOW_POLICY="auto", NOVA_INCREMENTAL_PREFILL="256", NO
 DF = dict(NOVA_SPECULATIVE="1", NOVA_SPEC_MODE="dflash", NOVA_SPEC_LENGTH="7", NOVA_SPEC_ADAPTIVE="1", NOVA_DFLASH_Q8="1")
 AU = dict(DF, NOVA_SPEC_MODE="auto", NOVA_PROMPT_LOOKUP="1")
 CFG = {
-  # Public build (tools\build-engine.ps1 -> target\engine): current source = Round 10.4.
+  # Public build (tools\build-engine.ps1 -> target\engine): current source = Round 11-15.
   "off": ("engine", dict(R10, NOVA_SPEC_MODE="off", NOVA_INCREMENTAL_PREFILL="auto")),
   "dflash": ("engine", dict(R10, **DF, NOVA_INCREMENTAL_PREFILL="auto")),
   "auto": ("engine", dict(R10, **AU, NOVA_INCREMENTAL_PREFILL="auto")),
@@ -53,6 +53,14 @@ CFG = {
   "r103-auto": ("engine-r10-3", dict(R10, **AU)),
   # Ablation: the Round 10.3 controller with Round 10.2 expert statistics.
   "r103-auto-oldstats": ("engine-r10-3", dict(R10, **AU, NOVA_SPEC_COMMIT_STATS="0")),
+  # Round 11-15 (engine-r15): prompt checkpoints, multi-point snapshots,
+  # per-piece short-path prefill, adaptive short-prompt threshold.
+  "r15-off": ("engine", dict(R10, NOVA_SPEC_MODE="off", NOVA_INCREMENTAL_PREFILL="auto")),
+  "r15-dflash": ("engine", dict(R10, **DF, NOVA_INCREMENTAL_PREFILL="auto")),
+  "r15-auto": ("engine", dict(R10, **AU, NOVA_INCREMENTAL_PREFILL="auto")),
+  # Ablations: Round 11/12 switches off (should match r103-off within noise).
+  "r15-off-nopiece": ("engine", dict(R10, NOVA_SPEC_MODE="off", NOVA_INCREMENTAL_PREFILL="auto",
+                                         NOVA_PREFILL_PIECEWISE="0", NOVA_PROMPT_CHECKPOINT="0")),
 }
 TEXT = {
   "chat": "Привет! Расскажи простыми словами, как работает холодильник и почему его нельзя ставить рядом с плитой.",

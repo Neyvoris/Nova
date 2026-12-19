@@ -81,6 +81,34 @@ pub(in super::super) struct ExpertTile {
     stage_matrices: Vec<[*const u8; 3]>,
     tile_staged: Vec<u32>,
     ple_rows: Vec<f32>,
+    /// r10.5 VRAM fallback: run the tile on the CPU paths (set by
+    /// `Forward::advance_prompt` for the last rung only).
+    pub(in super::super) force_cpu: bool,
+}
+
+/// r10.5 test hook (no effect unless set): NOVA_TEST_TILE_OOM_ABOVE=N makes
+/// every GPU prompt tile of more than N tokens report "out of VRAM" at block
+/// NOVA_TEST_TILE_OOM_BLOCK (default 36) before it touches that block, the
+/// way the 2026-12-18 refusal did. Exercises the rewind and tile ladder
+/// without another program filling VRAM.
+fn test_tile_oom(block: u32, lanes: usize) -> bool {
+    static HOOK: std::sync::OnceLock<Option<(usize, u32)>> = std::sync::OnceLock::new();
+    let hook = HOOK.get_or_init(|| {
+        let above = std::env::var("NOVA_TEST_TILE_OOM_ABOVE").ok()?.parse::<usize>().ok()?;
+        let at = std::env::var("NOVA_TEST_TILE_OOM_BLOCK")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(36);
+        eprintln!("test hook: GPU prompt tiles above {above} tokens fail at block {at}");
+        Some((above, at))
+    });
+    matches!(*hook, Some((above, at)) if block == at && lanes > above)
+}
+
+/// r10.5: a GPU tile call could not run for lack of VRAM. The kind is
+/// `OutOfMemory` so `Forward::advance_prompt` can rewind and retry the tile.
+pub(in super::super) fn vram_unavailable(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::OutOfMemory, what.to_string())
 }
 
 impl ExpertTile {
@@ -141,6 +169,7 @@ impl ExpertTile {
             stage_matrices: Vec::new(),
             tile_staged: Vec::new(),
             ple_rows: Vec::new(),
+            force_cpu: false,
         }
     }
 
@@ -168,7 +197,8 @@ impl ExpertTile {
             forward.seed_streams(token, start + lane, None)?;
             std::mem::swap(&mut self.streams[lane], &mut forward.scratch.streams);
         }
-        let gpu_tiles = forward.reader.has_gpu()
+        let gpu_tiles = !self.force_cpu
+            && forward.reader.has_gpu()
             && std::env::var("NOVA_GPU_PREFILL").map_or(true, |value| value != "0");
         self.gpu_ffn = gpu_tiles;
         // Resident tiles: every block on the GPU, streams never leave it
@@ -302,6 +332,9 @@ impl ExpertTile {
         histories: &[[u32; exp::PLE_NGRAM - 1]],
     ) -> io::Result<()> {
         let lanes = tokens.len();
+        if test_tile_oom(block, lanes) {
+            return Err(vram_unavailable("test hook: the GPU prompt path became unavailable mid-tile"));
+        }
         if block == exp::PLE_LAYER {
             if self.resident && !self.host_fresh {
                 // PLE runs on the host streams: fetch them, then re-upload.
@@ -325,7 +358,7 @@ impl ExpertTile {
         self.pack_for_gpu(lanes);
         self.tile_hidden.resize(lanes * WIDTH, 0.0);
         self.tile_inject.resize(lanes * STREAMS, 0.0);
-        let unavailable = || io::Error::other("the GPU prompt path became unavailable mid-tile");
+        let unavailable = || vram_unavailable("the GPU prompt path became unavailable mid-tile");
         let started = Instant::now();
         if let LayerState::Delta(state) = &mut forward.layers[block as usize] {
             if !state.tile(
@@ -378,7 +411,7 @@ impl ExpertTile {
                     &mut self.attention,
                 )?;
             if self.resident && !tiled {
-                return Err(io::Error::other(
+                return Err(vram_unavailable(
                     "the GPU attention tile became unavailable with resident streams",
                 ));
             }
@@ -706,7 +739,7 @@ impl ExpertTile {
                     Some(&self.tile_staged),
                     &mut self.tile_out,
                 )? {
-                    return Err(io::Error::other("the GPU expert path became unavailable"));
+                    return Err(vram_unavailable("the GPU expert path became unavailable"));
                 }
                 if mix {
                     self.mixed = true;
@@ -731,7 +764,7 @@ impl ExpertTile {
         let started = Instant::now();
         if self.resident {
             if !tiled {
-                return Err(io::Error::other(
+                return Err(vram_unavailable(
                     "the GPU router/shared tile became unavailable with resident streams",
                 ));
             }
@@ -990,6 +1023,69 @@ mod tests {
                 .iter()
                 .zip(&expected)
                 .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+    }
+
+    /// r10.5: the CPU grouped expert path gives every token the same bits
+    /// whether it runs in one tile or in halved tiles (the fallback ladder
+    /// halves tiles, and the CPU rung uses this path).
+    #[test]
+    fn halved_tiles_give_the_same_expert_rows() {
+        let pool = Pool::new(4);
+        let weights: Vec<[Vec<u8>; 3]> = (0..4)
+            .map(|expert| {
+                std::array::from_fn(|matrix| {
+                    let mut bytes = vec![0; MATRIX_BYTES];
+                    for (i, block) in bytes.chunks_exact_mut(q8::BLOCK_BYTES).enumerate() {
+                        block[..2].copy_from_slice(&0x1c00_u16.to_le_bytes());
+                        for (j, weight) in block[2..].iter_mut().enumerate() {
+                            *weight = ((5 * expert + matrix * 11 + i * 7 + j * 3) % 31) as u8;
+                        }
+                    }
+                    bytes
+                })
+            })
+            .collect();
+        let matrices: Vec<_> = weights
+            .iter()
+            .map(|w| Matrices(std::array::from_fn(|i| w[i].as_ptr())))
+            .collect();
+        let lanes = 8;
+        let inputs: Vec<Vec<f32>> = (0..lanes)
+            .map(|lane| (0..WIDTH).map(|i| ((i * 11 + lane * 5) % 41) as f32 * 0.05 - 1.0).collect())
+            .collect();
+        let selected: Vec<Vec<Pick>> = (0..lanes)
+            .map(|lane| {
+                (0..3)
+                    .map(|rank| Pick { expert: (lane + rank * 3) % 4, weight: [0.5, 0.3, 0.2][rank] })
+                    .collect()
+            })
+            .collect();
+        let run = |range: std::ops::Range<usize>| -> Vec<Vec<f32>> {
+            let mut plan = Plan::new();
+            let mut work = Work::new();
+            plan.build(&selected[range.clone()]);
+            let wave_matrices: Vec<_> = plan.groups.iter().map(|g| matrices[g.expert]).collect();
+            plan.project(&pool, &plan.groups, &wave_matrices, &inputs[range.clone()], &mut work);
+            (0..range.len())
+                .map(|lane| {
+                    let mut out = vec![0.0; WIDTH];
+                    work.mix(lane, &selected[range.start + lane], &mut out);
+                    out
+                })
+                .collect()
+        };
+        let whole = run(0..lanes);
+        let mut halves = run(0..lanes / 2);
+        halves.extend(run(lanes / 2..lanes));
+        let mut quarters = Vec::new();
+        for start in (0..lanes).step_by(2) {
+            quarters.extend(run(start..start + 2));
+        }
+        for split in [&halves, &quarters] {
+            for (a, b) in whole.iter().zip(split.iter()) {
+                assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()));
+            }
         }
     }
 }

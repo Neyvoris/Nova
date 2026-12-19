@@ -135,6 +135,16 @@ pub struct CudaStats {
     /// VRAM reserved by slab chunks, and the part handed out as weights.
     pub slab_reserved_bytes: usize,
     pub slab_used_bytes: usize,
+    /// VRAM fallback (r10.5): fixed-weight uploads refused during a prompt
+    /// that were retried after freeing VRAM, and how many of those then fit.
+    pub prefill_rescues: u64,
+    pub prefill_rescued: u64,
+    /// Round 13: allocations refused at the VRAM reserve (engine total).
+    pub vram_refusals: u64,
+    /// Prompt scratch given back to the driver by the fallback.
+    pub prefill_scratch_releases: u64,
+    /// Allocations that fit only after lowering the reserve to its floor.
+    pub prefill_floor_allocations: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -164,6 +174,10 @@ pub(super) struct Backend {
     accepting_weights: bool,
     /// Consecutive checks that found room again after a refused allocation.
     room_checks: u8,
+    /// Round 13: allocations the driver refused at the VRAM reserve, and how
+    /// many of them were logged (1, 2, 4, 8 ... then every 64th): the cache
+    /// filling up to the reserve is normal and used to flood the log.
+    vram_refusals: u64,
     reserve_bytes: usize,
     matvecs: u64,
     routed_hits: u64,
@@ -217,11 +231,84 @@ pub(super) struct Backend {
     journals: BTreeMap<u32, Allocation>,
     /// Round 10 DFlash 2 drafter weights and K/V rings.
     dflash: Vec<Allocation>,
+    /// VRAM fallback (r10.5, NOVA_PREFILL_FALLBACK=0 disables): a fixed weight
+    /// refused during a prompt is retried after routed experts and the
+    /// prompt scratch went back to the driver.
+    fallback: bool,
+    /// Rescues left in the current prompt (so a prompt that has fallen back
+    /// to the CPU does not try again for every matrix).
+    rescues_left: u32,
+    /// Reserve floor (NOVA_PREFILL_RESERVE_FLOOR_MIB, default 512) and
+    /// whether the current tile may allocate down to it.
+    floor_bytes: usize,
+    floor_on: bool,
+    /// An expert stage upload is live (its buffer must not be released).
+    stage_live: bool,
+    prefill_rescues: u64,
+    prefill_rescued: u64,
+    prefill_scratch_releases: u64,
+    prefill_floor_allocations: u64,
+}
+
+/// Rescues allowed per prompt before refusals are final again.
+const RESCUES_PER_PROMPT: u32 = 8;
+
+/// VRAM fallback switch (NOVA_PREFILL_FALLBACK=0 turns it off).
+pub(super) fn prefill_fallback_enabled() -> bool {
+    static VALUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| std::env::var("NOVA_PREFILL_FALLBACK").map_or(true, |v| v != "0"))
+}
+
+/// r10.5 test hook: NOVA_TEST_WEIGHT_REFUSALS=N refuses the first N fixed
+/// weight uploads made during prompts, as if the driver had no room.
+fn test_refusal() -> bool {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LEFT: AtomicI64 = AtomicI64::new(i64::MIN);
+    if LEFT.load(Ordering::Relaxed) == i64::MIN {
+        let n = std::env::var("NOVA_TEST_WEIGHT_REFUSALS")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        let _ = LEFT.compare_exchange(i64::MIN, n, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    LEFT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n > 0).then(|| n - 1))
+        .is_ok()
+}
+
+/// Reserve floor for the last GPU rung, never above the reserve itself.
+fn floor_bytes(reserve: usize) -> usize {
+    std::env::var("NOVA_PREFILL_RESERVE_FLOOR_MIB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or(512 * MIB, |mib| mib * MIB)
+        .min(reserve)
 }
 
 struct AttentionWorkspace {
     device: Allocation,
     packed: Vec<f32>,
+    /// Round 14 (NOVA_PIN_ATTENTION=1, experimental, default off): the packed
+    /// K/V rows are page-locked once, so the per-token upload of up to
+    /// 2 x 2051 x 512 floats (8.4 MB per attention layer) is a direct DMA
+    /// instead of a copy through the driver's staging buffer. Same bytes,
+    /// same kernel: only the copy path changes. GPU UNTESTED.
+    pinned: bool,
+    pin_tried: bool,
+}
+
+impl Drop for AttentionWorkspace {
+    fn drop(&mut self) {
+        if self.pinned {
+            // Page-locked memory must not go back to the allocator while
+            // registered; the context may already be gone, so keep it (once
+            // per CUDA backend, ~8.4 MB) until the process ends.
+            std::mem::forget(std::mem::take(&mut self.packed));
+        }
+    }
+}
+
+fn pin_attention_requested() -> bool {
+    std::env::var("NOVA_PIN_ATTENTION").is_ok_and(|value| value == "1")
 }
 
 impl AttentionWorkspace {
@@ -246,6 +333,21 @@ impl AttentionWorkspace {
         self.packed.clear();
         if self.packed.try_reserve_exact(2 * SELECTION_LIMIT * KV_WIDTH).is_err() {
             return Ok(false);
+        }
+        if !self.pin_tried {
+            self.pin_tried = true;
+            if pin_attention_requested() {
+                let bytes = self.packed.capacity() * std::mem::size_of::<f32>();
+                let status = unsafe {
+                    nova_cuda_host_register(context.handle.as_ptr(), self.packed.as_mut_ptr().cast(), bytes)
+                };
+                self.pinned = status == 0;
+                eprintln!(
+                    "cuda attention: packed rows {} ({} KiB)",
+                    if self.pinned { "page-locked" } else { "not page-locked (register failed)" },
+                    bytes / 1024
+                );
+            }
         }
         for plane in [keys, values] {
             for &row in selection {
@@ -334,6 +436,8 @@ impl Backend {
                 .map(|device| AttentionWorkspace {
                     device,
                     packed: Vec::new(),
+                    pinned: false,
+                    pin_tried: false,
                 })
         } else {
             None
@@ -363,6 +467,7 @@ impl Backend {
             routed_upload_left: 0,
             accepting_weights: true,
             room_checks: 0,
+            vram_refusals: 0,
             reserve_bytes: options.reserve_bytes,
             matvecs: 0,
             routed_hits: 0,
@@ -393,6 +498,15 @@ impl Backend {
             snapshot_pool: Vec::new(),
             journals: BTreeMap::new(),
             dflash: Vec::new(),
+            fallback: prefill_fallback_enabled(),
+            rescues_left: RESCUES_PER_PROMPT,
+            floor_bytes: floor_bytes(options.reserve_bytes),
+            floor_on: false,
+            stage_live: false,
+            prefill_rescues: 0,
+            prefill_rescued: 0,
+            prefill_scratch_releases: 0,
+            prefill_floor_allocations: 0,
         })
     }
 
@@ -989,6 +1103,11 @@ impl Backend {
             partial_uploads: self.partial_uploads,
             slab_reserved_bytes: slab_usage.1,
             slab_used_bytes: slab_usage.2,
+            prefill_rescues: self.prefill_rescues,
+            prefill_rescued: self.prefill_rescued,
+            vram_refusals: self.vram_refusals,
+            prefill_scratch_releases: self.prefill_scratch_releases,
+            prefill_floor_allocations: self.prefill_floor_allocations,
             weight_budget_bytes: self.limits.iter().sum(),
             resident_weight_bytes: self.resident.iter().sum(),
             matvecs: self.matvecs,
@@ -1019,6 +1138,17 @@ impl Backend {
     /// least recently used routed experts that decode added to VRAM.
     pub(super) fn begin_prefill(&mut self, tile_tokens: usize, rows: usize) {
         self.prefill_open = true;
+        self.rescues_left = RESCUES_PER_PROMPT;
+        // r10.5: a refusal pauses new allocations and `check_room` (which
+        // resumes them) does not run during prompts. Look once here, so one
+        // refused prompt does not refuse every later one.
+        if !self.accepting_weights
+            && self.mem_free().is_some_and(|free| free >= self.reserve_bytes + 64 * MIB)
+        {
+            self.accepting_weights = true;
+            self.room_checks = 0;
+            eprintln!("cuda vram: room again before a prompt, weight allocations resumed");
+        }
         self.prefill_shape = (self.prefill_shape.0.max(tile_tokens), rows);
         if self.pending.is_some() || !vram_lending() {
             return;
@@ -1088,6 +1218,172 @@ impl Backend {
         }
     }
 
+    /// r10.5: a failed request (the sequence was reset) closes its prompt:
+    /// the scratch goes back to the driver and new allocations may be tried
+    /// again (the driver-side reserve check still guards each one).
+    pub(super) fn abort_prefill(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
+        let was_open = self.prefill_open;
+        self.prefill_open = false;
+        self.set_floor(false);
+        if was_open && self.fallback {
+            self.release_scratch();
+            self.accepting_weights = true;
+            self.room_checks = 0;
+        }
+    }
+
+    /// Free VRAM above the reserve (negative when the driver has less).
+    pub(super) fn free_above_reserve(&self) -> Option<i64> {
+        self.mem_free().map(|free| free as i64 - self.reserve_bytes as i64)
+    }
+
+    /// Give the prompt scratch back to the driver (not while an expert stage
+    /// is live or streams are resident: the native side refuses then).
+    fn release_scratch(&mut self) -> bool {
+        if self.stage_live || self.pending.is_some() {
+            return false;
+        }
+        let before = self.mem_free();
+        let status = unsafe { nova_cuda_release_prefill(self.context.handle.as_ptr()) };
+        let after = self.mem_free();
+        if status != 0 {
+            return false;
+        }
+        let freed = match (before, after) {
+            (Some(before), Some(after)) => after.saturating_sub(before),
+            _ => 0,
+        };
+        if freed > 0 {
+            self.prefill_scratch_releases += 1;
+        }
+        freed > 0
+    }
+
+    /// Drop spare buffers and then the coldest routed experts until `want`
+    /// bytes are free or nothing is left to drop. Returns the bytes dropped.
+    fn drop_routed_until(&mut self, want: usize) -> usize {
+        let mut dropped = 0usize;
+        while {
+            self.trim_slabs();
+            self.mem_free().is_some_and(|free| free < want)
+        } {
+            if let Some(spare) = self.spare.pop() {
+                self.resident[WeightClass::Routed as usize] -= spare.bytes;
+                dropped += spare.bytes;
+                continue;
+            }
+            let Some(&(_, range)) = self.routed_lru.first() else { break };
+            let buffers = self.detach_expert(range);
+            if buffers.is_empty() {
+                continue;
+            }
+            for allocation in buffers {
+                self.resident[WeightClass::Routed as usize] -= allocation.bytes;
+                dropped += allocation.bytes;
+            }
+        }
+        dropped
+    }
+
+    /// Let the allocations of the current tile go down to the reserve floor
+    /// (true) or back to the normal reserve (false).
+    pub(super) fn set_floor(&mut self, on: bool) -> bool {
+        if on == self.floor_on {
+            return true;
+        }
+        if on && self.floor_bytes >= self.reserve_bytes {
+            return false;
+        }
+        let reserve = if on { self.floor_bytes } else { self.reserve_bytes };
+        let status = unsafe { nova_cuda_set_reserve(self.context.handle.as_ptr(), reserve) };
+        if status == 0 {
+            self.floor_on = on;
+            if on {
+                eprintln!(
+                    "cuda vram: prompt fallback: reserve lowered to its floor {} MiB for this tile (normal {} MiB)",
+                    self.floor_bytes / MIB,
+                    self.reserve_bytes / MIB
+                );
+            }
+        }
+        status == 0
+    }
+
+    /// Between prompt tiles (no stage, streams not resident): free routed
+    /// experts and the prompt scratch so the next attempt has room. Returns
+    /// the driver's free VRAM afterwards.
+    pub(super) fn prefill_relieve(&mut self, want_above_reserve: usize) -> Option<usize> {
+        if self.pending.is_some() {
+            return self.mem_free();
+        }
+        let before = self.mem_free().unwrap_or(0);
+        let dropped = self.drop_routed_until(self.reserve_bytes + want_above_reserve);
+        let released = self.release_scratch();
+        self.accepting_weights = true;
+        self.room_checks = 0;
+        let after = self.mem_free();
+        eprintln!(
+            "cuda vram: prompt fallback: freed VRAM before a retry: routed experts {} MiB, prompt scratch {}, driver free {} -> {} MiB (reserve {} MiB)",
+            dropped / MIB,
+            if released { "released" } else { "not held" },
+            before / MIB,
+            after.unwrap_or(0) / MIB,
+            self.reserve_bytes / MIB
+        );
+        after
+    }
+
+    /// r10.5 first rung, inside a GPU call before anything is written: a
+    /// fixed weight of a prompt tile was refused. Free routed experts (and
+    /// the prompt scratch when nothing holds it), then try once more; at the
+    /// floor rung the reserve is already lowered by `set_floor`.
+    fn rescue_allocation(&mut self, class: WeightClass, bytes: usize) -> io::Result<Option<Allocation>> {
+        let slot = class as usize;
+        if !self.fallback
+            || !self.prefill_open
+            || class == WeightClass::Routed
+            || self.rescues_left == 0
+            || self.pending.is_some()
+            || bytes > self.limits[slot].saturating_sub(self.resident[slot])
+        {
+            return Ok(None);
+        }
+        self.rescues_left -= 1;
+        self.prefill_rescues += 1;
+        let want = self.reserve_bytes.min(if self.floor_on { self.floor_bytes } else { usize::MAX })
+            + bytes
+            + 16 * MIB;
+        let dropped = self.drop_routed_until(want);
+        // The prompt scratch is re-created by the next tile call; streams that
+        // are resident on the device make the native side keep it.
+        let released = self
+            .mem_free()
+            .is_some_and(|free| free < want)
+            && self.release_scratch();
+        self.accepting_weights = true;
+        self.room_checks = 0;
+        let allocation = self.allocate(class, bytes)?;
+        if allocation.is_some() {
+            self.prefill_rescued += 1;
+            if self.floor_on {
+                self.prefill_floor_allocations += 1;
+            }
+        }
+        eprintln!(
+            "cuda vram: prompt fallback: {} KiB weight retry after freeing routed experts {} MiB{}: {} (driver free {} MiB, reserve {} MiB)",
+            bytes / 1024,
+            dropped / MIB,
+            if released { " and the prompt scratch" } else { "" },
+            if allocation.is_some() { "fits" } else { "still refused" },
+            self.mem_free().unwrap_or(0) / MIB,
+            if self.floor_on { self.floor_bytes } else { self.reserve_bytes } / MIB
+        );
+        Ok(allocation)
+    }
+
     /// Follow other programs' VRAM use during a sequence. After a refused
     /// allocation, new ones resume once the reserve plus two slab chunks was
     /// free at two checks in a row; when another program takes more than half
@@ -1128,7 +1424,9 @@ impl Backend {
             if self.room_checks >= 2 {
                 self.room_checks = 0;
                 self.accepting_weights = true;
-                eprintln!("cuda vram: room again at token {} (driver free {} MiB), weight allocations resumed", self.token, free / MIB);
+                if self.vram_refusals.is_power_of_two() || self.vram_refusals % 64 == 0 {
+                    eprintln!("cuda vram: room again at token {} (driver free {} MiB), weight allocations resumed", self.token, free / MIB);
+                }
             }
         }
     }
@@ -1207,8 +1505,12 @@ impl Backend {
         {
             return Ok(false);
         }
-        let Some(weights) = self.allocate(class, range.len())? else {
-            return Ok(false);
+        let weights = match self.allocate(class, range.len())? {
+            Some(weights) => weights,
+            None => match self.rescue_allocation(class, range.len())? {
+                Some(weights) => weights,
+                None => return Ok(false),
+            },
         };
         for at in (0..range.len()).step_by(CHUNK_BYTES) {
             let size = (range.len() - at).min(CHUNK_BYTES);
@@ -1272,6 +1574,18 @@ impl Backend {
         check(status, "fused matrix-vector multiply")?;
         self.matvecs = self.matvecs.saturating_add(requests.len() as u64);
         Ok(true)
+    }
+
+    /// r10.5 preflight: make every fixed matrix of a prompt tile resident
+    /// before the tile changes any state. False when one cannot be.
+    pub(super) fn ensure_prefill(
+        &mut self,
+        model: &ModelFile,
+        requests: &[Projection<'_>],
+        scratch: &mut Vec<u8>,
+    ) -> io::Result<bool> {
+        self.idle()?;
+        self.ensure_all(model, requests, scratch)
     }
 
     fn ensure_all(
@@ -1634,6 +1948,9 @@ impl Backend {
                 capacity,
             )
         };
+        if status == 0 {
+            self.stage_live = true;
+        }
         status == 0
     }
 
@@ -1641,6 +1958,9 @@ impl Backend {
     pub(super) fn stage_wait(&mut self, release: bool) -> io::Result<()> {
         let status =
             unsafe { nova_cuda_stage_wait(self.context.handle.as_ptr(), c_int::from(release)) };
+        if release && status == 0 {
+            self.stage_live = false;
+        }
         check(status, "expert stage wait")
     }
 
@@ -2345,6 +2665,11 @@ impl Backend {
         if !self.can_allocate(class, bytes) {
             return Ok(None);
         }
+        if class != WeightClass::Routed && self.prefill_open && test_refusal() {
+            self.accepting_weights = false;
+            eprintln!("test hook: refused a {} KiB weight allocation during a prompt", bytes / 1024);
+            return Ok(None);
+        }
         let allocation = if let Some((stride, slots)) = slab_shape(bytes).filter(|_| self.slabs_on) {
             match SlabPool::take(&self.slabs, bytes, stride) {
                 Some(allocation) => Some(allocation),
@@ -2363,13 +2688,17 @@ impl Backend {
             // External VRAM use can change during a sequence. Keep existing
             // residents and pause new allocations; `check_room` resumes them.
             self.accepting_weights = false;
+            self.vram_refusals += 1;
+            let n = self.vram_refusals;
+            if n.is_power_of_two() || n % 64 == 0 {
             eprintln!(
-                "cuda vram: allocation of {} KiB refused at token {} (driver free {} MiB); resident output {} / fixed {} / routed {} MiB (limits {} / {} / {} MiB); new allocations paused (VRAM reserve {} MiB)",
+                "cuda vram: allocation of {} KiB refused at token {} (driver free {} MiB, refusal #{n}); resident output {} / fixed {} / routed {} MiB (limits {} / {} / {} MiB); new allocations paused (VRAM reserve {} MiB)",
                 bytes / 1024, self.token, self.mem_free().unwrap_or(0) / MIB,
                 self.resident[0] / MIB, self.resident[1] / MIB, self.resident[2] / MIB,
                 self.limits[0] / MIB, self.limits[1] / MIB, self.limits[2] / MIB,
                 self.reserve_bytes / MIB
             );
+            }
         }
         Ok(allocation)
     }
@@ -3049,6 +3378,7 @@ unsafe extern "C" {
     fn nova_cuda_stage_wait(handle: *mut c_void, release: c_int) -> c_int;
     fn nova_cuda_mem_info(handle: *mut c_void, free: *mut usize, total: *mut usize) -> c_int;
     fn nova_cuda_release_prefill(handle: *mut c_void) -> c_int;
+    fn nova_cuda_set_reserve(handle: *mut c_void, reserve: usize) -> c_int;
     fn nova_cuda_project_tile(
         handle: *mut c_void,
         tokens: usize,
@@ -3432,5 +3762,94 @@ mod tests {
         assert!(backend.weights.contains_key(&pinned));
         assert!(!backend.weights.contains_key(&old));
         assert_eq!(backend.stats().resident_weight_bytes, row);
+    }
+
+    /// r10.5: a fixed weight refused during a prompt is retried after the
+    /// rescue (still refused here: nothing can be freed), then fits once the
+    /// reserve is lowered to its floor; a failed prompt re-opens allocations.
+    #[test]
+    #[ignore = "requires an Ada CUDA GPU and a build with the cuda feature"]
+    fn vram_fallback_rescue_floor_and_abort_reopen_allocations() {
+        let file = Fixture::new();
+        let model = file.open();
+        let tensor = &model.tensors[TENSOR];
+        let range = model.tensor_range(tensor, 0, 3 * q8::BLOCK_BYTES).unwrap();
+        let request = Projection { tensor, start: 0, range, class: WeightClass::Dense };
+        let options = CudaOptions {
+            weight_budget_bytes: 64 * MIB,
+            reserve_bytes: 32 * MIB,
+            ..CudaOptions::default()
+        };
+        let mut backend = Backend::new(options, 0, q8::BLOCK_ELEMS, 1).unwrap();
+        backend.fallback = true;
+        backend.begin_prefill(16, 16);
+        // Simulate another program holding all VRAM: the normal reserve is
+        // everything that is free now.
+        let free = backend.mem_free().unwrap();
+        backend.reserve_bytes = free;
+        backend.floor_bytes = 32 * MIB;
+        assert_eq!(unsafe { nova_cuda_set_reserve(backend.context.handle.as_ptr(), free) }, 0);
+        let mut scratch = Vec::new();
+        assert!(!backend.ensure(&model, &request, true, &mut scratch).unwrap());
+        let stats = backend.stats();
+        assert_eq!((stats.prefill_rescues, stats.prefill_rescued), (1, 0));
+        assert!(!backend.accepting_weights, "a refusal still pauses allocations");
+        // Floor rung: the same weight fits with the reserve at its floor.
+        assert!(backend.set_floor(true));
+        assert!(backend.ensure(&model, &request, true, &mut scratch).unwrap());
+        let stats = backend.stats();
+        assert_eq!((stats.prefill_rescues, stats.prefill_rescued, stats.prefill_floor_allocations), (2, 1, 1));
+        assert!(backend.set_floor(false));
+        // A failed prompt closes and re-opens allocations.
+        backend.accepting_weights = false;
+        backend.abort_prefill();
+        assert!(!backend.prefill_open);
+        assert!(backend.accepting_weights);
+        assert!(!backend.floor_on);
+        // The rescue budget is per prompt and only while a prompt is open.
+        backend.reserve_bytes = 32 * MIB;
+        assert_eq!(unsafe { nova_cuda_set_reserve(backend.context.handle.as_ptr(), 32 * MIB) }, 0);
+        backend.accepting_weights = false;
+        backend.begin_prefill(16, 16);
+        assert!(backend.accepting_weights, "room again before a prompt");
+        assert_eq!(backend.rescues_left, RESCUES_PER_PROMPT);
+    }
+
+    /// r10.5: a prompt tile's rows do not depend on how many tokens share the
+    /// tile (same kernel class), so a halved retry computes the same rows.
+    #[test]
+    #[ignore = "requires an Ada CUDA GPU and a build with the cuda feature"]
+    fn prompt_tile_rows_do_not_depend_on_tile_size() {
+        let file = Fixture::new();
+        let model = file.open();
+        let tensor = &model.tensors[TENSOR];
+        let range = model.tensor_range(tensor, 0, 3 * q8::BLOCK_BYTES).unwrap();
+        let request = [Projection { tensor, start: 0, range, class: WeightClass::Dense }];
+        let options = CudaOptions {
+            weight_budget_bytes: 64 * MIB,
+            reserve_bytes: 32 * MIB,
+            ..CudaOptions::default()
+        };
+        let mut backend = Backend::new(options, 0, q8::BLOCK_ELEMS, 1).unwrap();
+        let columns = q8::BLOCK_ELEMS;
+        let tokens = 256;
+        let input: Vec<f32> = (0..tokens * columns)
+            .map(|i| ((i * 7919) % 1013) as f32 / 97.0 - 5.0)
+            .collect();
+        let mut scratch = Vec::new();
+        let mut whole = vec![f32::NAN; tokens * 3];
+        assert!(backend.project_tile(&model, &request, tokens, &input, &mut whole, &mut scratch).unwrap());
+        for tile in [128, 64, 32, 8] {
+            let mut parts = vec![f32::NAN; tokens * 3];
+            for (index, chunk) in input.chunks(tile * columns).enumerate() {
+                let n = chunk.len() / columns;
+                let out = &mut parts[index * tile * 3..index * tile * 3 + n * 3];
+                assert!(backend.project_tile(&model, &request, n, chunk, out, &mut scratch).unwrap());
+            }
+            assert!(
+                whole.iter().zip(&parts).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{tile}-token tiles differ from one {tokens}-token tile"
+            );
+        }
     }
 }

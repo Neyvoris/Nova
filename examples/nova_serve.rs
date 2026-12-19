@@ -47,7 +47,7 @@ const PAD: u32 = 248_056;
 /// Encoded pictures kept for reuse.
 const MEDIA_KEEP: usize = 64;
 /// Engine build reported in `ready` and `done` lines (monitor).
-const ENGINE_VERSION: &str = "r10.4";
+const ENGINE_VERSION: &str = "r15";
 
 /// Number of the last `gen` line read, and of the last one cancelled. Counting
 /// them keeps a late `cancel` from hitting the request after it.
@@ -252,6 +252,13 @@ struct Reuse {
     limit: usize,
     min_position: usize,
     commit_stop: bool,
+    /// Round 11 (NOVA_PROMPT_CHECKPOINT, default on): also checkpoint the last
+    /// turn boundary inside a new prompt (the end of the last user / tool
+    /// turn, before `<|im_start|>assistant`), so a client that sends the reply
+    /// back in another form (reasoning dropped, tool call re-serialised)
+    /// re-reads only that reply.
+    prompt_checkpoint: bool,
+    prompt_checkpoint_min: usize,
     taken: u64,
     restored: u64,
     failed: u64,
@@ -267,12 +274,17 @@ impl Reuse {
         let limit = env::var("NOVA_CHECKPOINTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4).min(32);
         let min_position = env::var("NOVA_CHECKPOINT_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256);
         let commit_stop = limit > 0 && env::var("NOVA_COMMIT_STOP").map_or(true, |v| v != "0");
+        let prompt_checkpoint = limit > 0 && env::var("NOVA_PROMPT_CHECKPOINT").map_or(true, |v| v != "0");
+        let prompt_checkpoint_min =
+            env::var("NOVA_PROMPT_CHECKPOINT_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256);
         let auto_crossover = env::var("NOVA_INCREMENTAL_PREFILL").is_ok_and(|v| v.eq_ignore_ascii_case("auto"));
         Self {
             items: Vec::new(),
             limit,
             min_position,
             commit_stop,
+            prompt_checkpoint,
+            prompt_checkpoint_min,
             taken: 0,
             restored: 0,
             failed: 0,
@@ -310,6 +322,40 @@ impl Reuse {
 
     fn clear(&mut self) {
         self.items.clear();
+    }
+
+    /// Round 11: the checkpoints a snapshot of a `len`-token sequence stores
+    /// (the newest ones, plus the earliest: usually the system prompt).
+    fn snapshot_points(&self, len: usize) -> Vec<&nova_engine::qwen4::Checkpoint> {
+        let limit = snapshot_points_limit();
+        let inside: Vec<&nova_engine::qwen4::Checkpoint> =
+            self.items.iter().filter(|c| c.position() < len).collect();
+        if limit == 0 || inside.is_empty() {
+            return Vec::new();
+        }
+        if inside.len() <= limit {
+            return inside;
+        }
+        let mut chosen = vec![inside[0]];
+        chosen.extend_from_slice(&inside[inside.len() - (limit - 1).max(0)..]);
+        chosen.truncate(limit);
+        chosen
+    }
+
+    /// Round 11: after a snapshot load, its stored points become the
+    /// in-memory checkpoints of the loaded sequence (sorted, bounded).
+    fn adopt(&mut self, mut points: Vec<nova_engine::qwen4::Checkpoint>, len: usize) {
+        self.items.clear();
+        if self.limit == 0 {
+            return;
+        }
+        points.retain(|c| c.position() <= len);
+        points.sort_by_key(|c| c.position());
+        points.dedup_by_key(|c| c.position());
+        while points.len() > self.limit {
+            points.remove(if points.len() > 1 { 1 } else { 0 });
+        }
+        self.items = points;
     }
 
     fn has(&self, position: usize) -> bool {
@@ -404,6 +450,77 @@ impl Reuse {
             self.incremental_limit()
         )
     }
+}
+
+/// Round 12: which path fed each piece of a prompt.
+#[derive(Default)]
+struct PrefillPaths {
+    pieces: usize,
+    small_tokens: usize,
+    small_ms: f64,
+    tile_tokens: usize,
+    tile_ms: f64,
+    media_tokens: usize,
+    media_ms: f64,
+}
+
+impl PrefillPaths {
+    fn note(&mut self, small: bool, tokens: usize, ms: f64) {
+        self.pieces += 1;
+        if small {
+            self.small_tokens += tokens;
+            self.small_ms += ms;
+        } else {
+            self.tile_tokens += tokens;
+            self.tile_ms += ms;
+        }
+    }
+
+    /// `incremental` / `grouped` as before; `mixed` when both paths ran.
+    fn mode(&self, incremental: bool) -> &'static str {
+        match (self.small_tokens > 0, self.tile_tokens > 0) {
+            (true, true) => "mixed",
+            (true, false) => "incremental",
+            (false, true) => "grouped",
+            (false, false) => if incremental { "incremental" } else { "grouped" },
+        }
+    }
+
+    fn fields(&self) -> String {
+        format!(
+            "prefill_pieces={} prefill_small_tokens={} prefill_small_ms={:.1} prefill_tile_tokens={} prefill_tile_ms={:.1} prefill_media_tokens={} prefill_media_ms={:.1}",
+            self.pieces, self.small_tokens, self.small_ms, self.tile_tokens, self.tile_ms, self.media_tokens, self.media_ms
+        )
+    }
+}
+
+/// Round 12 switch (NOVA_PREFILL_PIECEWISE=0 = Round 10 rule: the short path
+/// only when the whole new prompt is short).
+fn piecewise_prefill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env::var("NOVA_PREFILL_PIECEWISE").map_or(true, |v| v != "0"))
+}
+
+/// Round 11: the longest tail after a prompt boundary that is fed through the
+/// small-batch path (`<|im_start|>assistant\n<think>` and similar).
+const PROMPT_TAIL_SMALL: usize = 16;
+
+/// Round 11: position right after the last `<|im_end|>\n` of `ids` that lies
+/// in the part still to be fed (after `common`, before the last prompt token),
+/// at least `min_new` tokens past `common` and at least `min_position` from
+/// the start. None when there is none (or it is not worth a checkpoint).
+fn prompt_boundary(ids: &[u32], keys: &[u32], common: usize, min_new: usize, min_position: usize) -> Option<usize> {
+    let end = ids.len().checked_sub(1)?;
+    let mut b = end;
+    while b >= 2 && b > common {
+        if ids[b - 2] == IM_END && ids[b - 1] == NEWLINE && keys.get(b - 1) == Some(&0) {
+            break;
+        }
+        b -= 1;
+    }
+    (b > common && b >= 2 && b < end + 1 && b - common >= min_new && b >= min_position
+        && ids[b - 2] == IM_END && ids[b - 1] == NEWLINE)
+        .then_some(b)
 }
 
 /// True when `history` ends right after `<|im_end|>\n` (a turn boundary).
@@ -625,7 +742,7 @@ fn run() -> Result<String, Box<dyn std::error::Error>> {
         let mut o = out.lock();
         writeln!(
             o,
-            "ready cuda={} context={context} engine={ENGINE_VERSION} cancel=1 spec={} spec_mode={} spec_len={} dflash={} ckpt={} ckpt_limit={} commit_stop={} load_ms={}",
+            "ready cuda={} context={context} engine={ENGINE_VERSION} cancel=1 spec={} spec_mode={} spec_len={} dflash={} ckpt={} ckpt_limit={} commit_stop={} snap_points={} prompt_ckpt={} load_ms={}",
             cfg!(feature = "cuda"),
             if spec.config.on { "on" } else { "off" },
             spec.config.mode,
@@ -634,6 +751,8 @@ fn run() -> Result<String, Box<dyn std::error::Error>> {
             u8::from(reuse.limit > 0),
             reuse.limit,
             u8::from(reuse.commit_stop),
+            if reuse.limit > 0 { snapshot_points_limit() } else { 0 },
+            u8::from(reuse.prompt_checkpoint),
             process_start.elapsed().as_millis(),
         )?;
         // Latency round: where the load time went (bridge: worker_startup_ms).
@@ -725,37 +844,60 @@ fn run() -> Result<String, Box<dyn std::error::Error>> {
         // whole sequence (engine state + token history).
         if let Some(path) = line.strip_prefix("save ") {
             let started = Instant::now();
-            let result = save_snapshot(&mut forward, &history, &history_keys, &media, path.trim());
+            let points = reuse.snapshot_points(history.len());
+            let result = save_snapshot(&mut forward, &history, &history_keys, &media, path.trim(), &points);
             let mut o = out.lock();
             match result {
                 Ok(bytes) => writeln!(
                     o,
-                    "done save tokens={} bytes={bytes} ms={}",
+                    "done save tokens={} bytes={bytes} ms={} points={}",
                     history.len(),
-                    started.elapsed().as_millis()
+                    started.elapsed().as_millis(),
+                    point_list(points.iter().map(|c| c.position()))
                 )?,
                 Err(error) => writeln!(o, "err save: {error}")?,
             }
             o.flush()?;
             continue;
         }
-        if let Some(path) = line.strip_prefix("load ") {
+        if let Some(rest) = line.strip_prefix("load ") {
+            // Round 11: `load <path> [<pos>]`; with <pos>, go back to the
+            // checkpoint stored in the file at exactly that many tokens.
             let started = Instant::now();
-            let result = load_snapshot(&mut forward, &mut media, path.trim());
+            let (path, target) = split_load_args(rest);
+            let result = load_snapshot(&mut forward, &mut media, path);
             // The loaded sequence replaces the one the checkpoints belong to.
             reuse.clear();
+            let result = result.and_then(|(ids, keys, points)| {
+                reuse.adopt(points, ids.len());
+                match target {
+                    Some(pos) if pos != ids.len() => match reuse.rewind_exact(&mut forward, pos) {
+                        Ok(()) => Ok((ids[..pos].to_vec(), keys[..pos].to_vec())),
+                        Err(why) => Err(io::Error::other(format!("point {pos}: {why}"))),
+                    },
+                    _ => Ok((ids, keys)),
+                }
+            });
             let mut o = out.lock();
             match result {
                 Ok((ids, keys)) => {
                     history = ids;
                     history_keys = keys;
-                    writeln!(o, "done load tokens={} ms={}", history.len(), started.elapsed().as_millis())?;
+                    writeln!(o, "{}", reuse.line(&history))?;
+                    writeln!(
+                        o,
+                        "done load tokens={} ms={} points={}",
+                        history.len(),
+                        started.elapsed().as_millis(),
+                        point_list(reuse.items.iter().map(|c| c.position()))
+                    )?;
                 }
                 Err(error) => {
                     // Never keep a half-replaced sequence.
                     forward.reset();
                     history.clear();
                     history_keys.clear();
+                    reuse.clear();
                     writeln!(o, "err load: {error}")?;
                 }
             }
@@ -875,6 +1017,7 @@ fn save_snapshot(
     keys: &[u32],
     media: &MediaStore,
     path: &str,
+    points: &[&nova_engine::qwen4::Checkpoint],
 ) -> io::Result<u64> {
     let temp = format!("{path}.tmp");
     {
@@ -905,13 +1048,27 @@ fn save_snapshot(
                 w.write_all(name.as_bytes())?;
             }
         }
+        // Round 11: multi-point snapshot. Older engines stop reading before
+        // this record, so the file stays loadable by them.
+        if !points.is_empty() {
+            w.write_all(POINTS_TAG)?;
+            w.write_all(&(points.len() as u64).to_le_bytes())?;
+            for point in points {
+                point.write_to(&mut w)?;
+            }
+        }
         w.flush()?;
     }
     std::fs::rename(&temp, path)?;
     Ok(std::fs::metadata(path)?.len())
 }
 
-fn load_snapshot(forward: &mut Forward<'_>, media: &mut MediaStore, path: &str) -> io::Result<(Vec<u32>, Vec<u32>)> {
+#[allow(clippy::type_complexity)]
+fn load_snapshot(
+    forward: &mut Forward<'_>,
+    media: &mut MediaStore,
+    path: &str,
+) -> io::Result<(Vec<u32>, Vec<u32>, Vec<nova_engine::qwen4::Checkpoint>)> {
     use std::io::Read;
     let file = std::fs::File::open(path)?;
     let mut r = io::BufReader::with_capacity(8 << 20, file);
@@ -934,8 +1091,10 @@ fn load_snapshot(forward: &mut Forward<'_>, media: &mut MediaStore, path: &str) 
         return Err(io::Error::new(io::ErrorKind::InvalidData, "history does not match the state"));
     }
     let mut keys = vec![0u32; ids.len()];
+    let mut points = Vec::new();
     let mut tag = [0u8; 8];
-    if r.read_exact(&mut tag).is_ok() && &tag == b"NOVAKEYS" {
+    let mut have_tag = r.read_exact(&mut tag).is_ok();
+    if have_tag && &tag == b"NOVAKEYS" {
         let mut word = [0u8; 8];
         let mut next = |r: &mut io::BufReader<std::fs::File>| -> io::Result<u64> {
             r.read_exact(&mut word)?;
@@ -953,8 +1112,69 @@ fn load_snapshot(forward: &mut Forward<'_>, media: &mut MediaStore, path: &str) 
             let h = media.handle(&String::from_utf8_lossy(&name));
             keys[start..start + len].fill(h);
         }
+        have_tag = r.read_exact(&mut tag).is_ok();
     }
-    Ok((ids, keys))
+    if have_tag && &tag == POINTS_TAG && points_enabled() {
+        let mut word = [0u8; 8];
+        r.read_exact(&mut word)?;
+        let count = u64::from_le_bytes(word) as usize;
+        if count > 64 {
+            forward.reset();
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad point count"));
+        }
+        for _ in 0..count {
+            match nova_engine::qwen4::Checkpoint::read_from(&mut r) {
+                // Only points inside this sequence and not inside a picture.
+                Ok(point) if point.position() > 0 && point.position() <= ids.len() => {
+                    let p = point.position();
+                    if p == ids.len() || keys[p] == 0 || keys[p - 1] != keys[p] {
+                        points.push(point);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    // A damaged point record: the full state is still good.
+                    eprintln!("snapshot points ignored: {error}");
+                    points.clear();
+                    break;
+                }
+            }
+        }
+    }
+    Ok((ids, keys, points))
+}
+
+/// Round 11: record tag of the checkpoint list in a snapshot file.
+const POINTS_TAG: &[u8; 8] = b"NOVAPTS1";
+
+/// Round 11 switch: NOVA_SNAPSHOT_POINTS=<n> stores up to n in-memory
+/// checkpoints in each snapshot (default 4, 0 = off, old file layout).
+fn snapshot_points_limit() -> usize {
+    env::var("NOVA_SNAPSHOT_POINTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4).min(32)
+}
+
+fn points_enabled() -> bool {
+    snapshot_points_limit() > 0
+}
+
+fn point_list(points: impl Iterator<Item = usize>) -> String {
+    let list: Vec<String> = points.map(|p| p.to_string()).collect();
+    if list.is_empty() { "-".to_string() } else { list.join(",") }
+}
+
+/// `load` arguments: the path (may contain spaces) and an optional trailing
+/// token count. A path that ends in a number is taken whole when the bridge
+/// sends no position (paths always end in `.state`).
+fn split_load_args(rest: &str) -> (&str, Option<usize>) {
+    let rest = rest.trim();
+    if let Some((path, last)) = rest.rsplit_once(' ') {
+        if let Ok(pos) = last.parse::<usize>() {
+            if !path.trim().is_empty() {
+                return (path.trim(), Some(pos));
+            }
+        }
+    }
+    (rest, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1016,6 +1236,12 @@ fn generate(
     if common == history.len() && common < ids.len() && at_turn_boundary(history, history_keys) {
         reuse.take(forward, common);
     }
+    // Round 11: the last turn boundary inside the new part of the prompt.
+    let boundary = if reuse.prompt_checkpoint {
+        prompt_boundary(ids, keys, common, reuse.prompt_checkpoint_min.max(1), reuse.min_position)
+    } else {
+        None
+    };
     let checkpoint_ms = checkpoint_started.elapsed().as_secs_f64() * 1e3;
     {
         let mut o = out.lock();
@@ -1040,6 +1266,8 @@ fn generate(
     let mut done = 0;
     let mut at = 0;
     let mut incremental = false;
+    // Round 12: how the new part of the prompt was fed (telemetry).
+    let mut pf = PrefillPaths::default();
     while at < prefix.len() {
         if cancelled() {
             // `history` holds exactly what was fed, so a retry of the same
@@ -1056,12 +1284,29 @@ fn generate(
         }
         let key = prefix_keys[at];
         let run = prefix_keys[at..].iter().take_while(|&&k| k == key).count();
-        let run = if key == 0 { run.min(chunk) } else { run };
+        let mut run = if key == 0 { run.min(chunk) } else { run };
+        // Round 11: end a piece exactly at the prompt's last turn boundary.
+        let mut tail_piece = false;
+        if let Some(b) = boundary {
+            let here = common + at;
+            if key == 0 && here < b && here + run > b {
+                run = b - here;
+            }
+            tail_piece = key == 0 && here >= b;
+        }
         let part = &prefix[at..at + run];
         if key == 0 {
             let short_limit = reuse.incremental_limit();
             let piece_started = Instant::now();
-            let small = common > 0 && short_limit > 0 && prefix.len() <= short_limit;
+            // The few tokens after the boundary (`<|im_start|>assistant\n`)
+            // go through the small-batch path instead of a whole prompt tile.
+            // Round 12 (NOVA_PREFILL_PIECEWISE, default on): the choice is
+            // made per text piece, so a short piece between two pictures or
+            // after a checkpoint split does not pay a whole prompt tile.
+            let piecewise = piecewise_prefill() && common + at > 0 && short_limit > 0 && part.len() <= short_limit;
+            let small = (common > 0 && short_limit > 0 && prefix.len() <= short_limit)
+                || (tail_piece && part.len() <= PROMPT_TAIL_SMALL)
+                || piecewise;
             if small {
                 // Round 10: short follow-up via the small-batch path.
                 forward.advance_small(part)?;
@@ -1069,8 +1314,11 @@ fn generate(
             } else {
                 forward.advance_prompt(part)?;
             }
-            reuse.observe_prefill(small, part.len(), piece_started.elapsed().as_secs_f64() * 1e3);
+            let piece_ms = piece_started.elapsed().as_secs_f64() * 1e3;
+            reuse.observe_prefill(small, part.len(), piece_ms);
+            pf.note(small, part.len(), piece_ms);
         } else {
+            let media_started = Instant::now();
             let name = &media.names[key as usize - 1];
             let m = media
                 .items
@@ -1080,11 +1328,21 @@ fn generate(
                 return Err(io::Error::other("picture size changed"));
             }
             forward.advance_media(PAD, m.rows.clone(), m.nx, m.ny)?;
+            pf.media_ms += media_started.elapsed().as_secs_f64() * 1e3;
+            pf.media_tokens += run;
         }
         history.extend_from_slice(part);
         history_keys.extend_from_slice(&prefix_keys[at..at + run]);
         at += run;
         done += run;
+        if boundary == Some(history.len()) && at_turn_boundary(history, history_keys) {
+            let taken = Instant::now();
+            reuse.take(forward, history.len());
+            let ms = taken.elapsed().as_secs_f64() * 1e3;
+            if ms > 50.0 {
+                eprintln!("prompt checkpoint at {} took {ms:.0} ms", history.len());
+            }
+        }
         if done < prefix.len() {
             let mut o = out.lock();
             writeln!(o, "prefill_progress done={done} ms={}", started.elapsed().as_millis())?;
@@ -1117,6 +1375,9 @@ fn generate(
     // Expert-source counters at decode start (per-request deltas in `done`).
     let experts0 = forward.expert_stats();
     let gpu0 = forward.cuda_stats().map_or(0, |c| c.routed_hits);
+    let fallback0 = forward.prefill_fallback();
+    let rescue0 = forward.cuda_stats().map_or((0, 0), |c| (c.prefill_rescues, c.prefill_rescued));
+    let refusals0 = forward.cuda_stats().map_or(0, |c| c.vram_refusals);
     let batch0 = forward.batch_counters();
     let mut diag = MarginDiag::from_env();
     let vocab = logits.len();
@@ -1389,6 +1650,8 @@ fn generate(
         }
     };
     let experts1 = forward.expert_stats();
+    let fallback1 = forward.prefill_fallback();
+    let rescue1 = forward.cuda_stats().map_or((0, 0), |c| (c.prefill_rescues, c.prefill_rescued));
     let gpu_uses = forward.cuda_stats().map_or(0, |c| c.routed_hits).saturating_sub(gpu0) / 3;
     let ram_hits = experts1.hits.saturating_sub(experts0.hits);
     let misses = experts1.misses.saturating_sub(experts0.misses);
@@ -1403,7 +1666,10 @@ fn generate(
     let memory_fields = format!(
         "gpu_expert_pct={:.1} ram_expert_pct={:.1} ssd_expert_pct={:.1} ssd_read_mib={} prefetched={} prefetch_used={} \
          prefetch_useful_pct={:.1} prefetch_wasted={} ram_shadows={} vram_reserved_mib={} gpu_expert_lane_pct={:.1} \
-         hot_uploads={} hot_evictions={} spec_dropped_lane_uses={}",
+         hot_uploads={} hot_evictions={} spec_dropped_lane_uses={} prefill_vram_retries={} prefill_vram_halvings={} \
+         prefill_vram_floor_tiles={} prefill_cpu_fallbacks={} prefill_vram_failures={} prefill_preflight_misses={} \
+         prefill_weight_rescues={} prefill_weight_rescued={} prefill_tile_cap={} prefill_vram_mode={} \
+         vram_refusals={} ssd_kib_per_token={:.0}",
         gpu_uses as f64 * 100.0 / uses,
         ram_hits as f64 * 100.0 / uses,
         misses as f64 * 100.0 / uses,
@@ -1418,6 +1684,24 @@ fn generate(
         counters.hot_uploads,
         counters.hot_evictions,
         counters.dropped_lane_uses,
+        fallback1.retries - fallback0.retries,
+        fallback1.halvings - fallback0.halvings,
+        fallback1.floor_tiles - fallback0.floor_tiles,
+        fallback1.cpu_fallbacks - fallback0.cpu_fallbacks,
+        fallback1.failures - fallback0.failures,
+        fallback1.preflight_misses - fallback0.preflight_misses,
+        rescue1.0 - rescue0.0,
+        rescue1.1 - rescue0.1,
+        fallback1.tile_cap,
+        if fallback1.cpu_fallbacks > fallback0.cpu_fallbacks {
+            "cpu"
+        } else if fallback1.retries > fallback0.retries || rescue1.0 > rescue0.0 {
+            "degraded"
+        } else {
+            "normal"
+        },
+        forward.cuda_stats().map_or(0, |c| c.vram_refusals).saturating_sub(refusals0),
+        (experts1.read_bytes.saturating_sub(experts0.read_bytes) >> 10) as f64 / generated.max(1) as f64,
     );
     let spec_fields = format!(
         "engine={ENGINE_VERSION} spec={} spec_mode={} spec_len={} spec_passes={} spec_drafted={} spec_accepted={} \
@@ -1500,13 +1784,15 @@ fn generate(
         // Extra fields come after the ones the bridge parses (all key=value).
         writeln!(
             o,
-            "done {reason} prompt={} reused={common} prefill_ms={prefill_ms} generated={generated} decode_ms={decode_ms} sample_ms={:.1} {} {spec_fields} {memory_fields} prefill_mode={} prefill_new={} rewind={rewound} restore_ms={restore_ms:.1} checkpoint_ms={checkpoint_ms:.1} incremental_limit={}{diag_fields}",
+            "done {reason} prompt={} reused={common} prefill_ms={prefill_ms} generated={generated} decode_ms={decode_ms} sample_ms={:.1} {} {spec_fields} {memory_fields} prefill_mode={} prefill_new={} rewind={rewound} restore_ms={restore_ms:.1} checkpoint_ms={checkpoint_ms:.1} incremental_limit={} {} prompt_ckpt_at={}{diag_fields}",
             ids.len(),
             sample_ns as f64 * 1e-6,
             meter.summary(),
-            if incremental { "incremental" } else { "grouped" },
+            pf.mode(incremental),
             ids.len() - common,
             reuse.incremental_limit(),
+            pf.fields(),
+            boundary.unwrap_or(0),
         )?;
         o.flush()?;
     }
@@ -1663,6 +1949,42 @@ fn encode_media(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_boundary_finds_the_last_turn_end() {
+        // [sys ... <|im_end|> \n] [user ... <|im_end|> \n] <|im_start|> assistant \n <think>
+        let mut ids: Vec<u32> = (0..300).collect();
+        ids.extend([IM_END, NEWLINE]);
+        ids.extend(1000..1400);
+        ids.extend([IM_END, NEWLINE]);
+        let b = ids.len();
+        ids.extend([248_045, 74_455, NEWLINE, 248_068]);
+        let keys = vec![0u32; ids.len()];
+        assert_eq!(prompt_boundary(&ids, &keys, 0, 1, 256), Some(b));
+        // Too close to what is already cached: not worth a checkpoint.
+        assert_eq!(prompt_boundary(&ids, &keys, b - 10, 256, 256), None);
+        // Already cached up to (or past) the boundary.
+        assert_eq!(prompt_boundary(&ids, &keys, b, 1, 1), None);
+        // Before the minimum position.
+        assert_eq!(prompt_boundary(&ids, &keys, 0, 1, b + 1), None);
+        // A picture token in place of the newline is not a boundary.
+        let mut pic = keys.clone();
+        pic[b - 1] = 3;
+        assert_eq!(prompt_boundary(&ids, &pic, 0, 1, 1), Some(302));
+        // No boundary at all.
+        let plain: Vec<u32> = (0..50).collect();
+        assert_eq!(prompt_boundary(&plain, &vec![0; 50], 0, 1, 1), None);
+    }
+
+    #[test]
+    fn load_arguments_with_and_without_a_point() {
+        assert_eq!(split_load_args("C:\\s\\a.state"), ("C:\\s\\a.state", None));
+        assert_eq!(split_load_args("C:\\s\\a.state 40543"), ("C:\\s\\a.state", Some(40543)));
+        assert_eq!(split_load_args("C:\\my states\\a.state 7"), ("C:\\my states\\a.state", Some(7)));
+        assert_eq!(split_load_args("C:\\my states\\a.state"), ("C:\\my states\\a.state", None));
+        assert_eq!(point_list([1usize, 20, 300].into_iter()), "1,20,300");
+        assert_eq!(point_list(std::iter::empty()), "-");
+    }
 
     #[test]
     fn top_k_matches_a_full_sort() {

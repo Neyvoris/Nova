@@ -109,6 +109,17 @@ pub struct Forward<'a> {
     tap_first: usize,
     /// Round 10 DFlash 2 drafter (GPU), when loaded.
     dflash: Option<Box<dflash::DFlash>>,
+    /// r10.5 VRAM fallback for grouped prompt tiles.
+    tile_ladder: prefill::TileLadder,
+}
+
+/// r10.5: where a prompt tile can be rewound to after running out of VRAM.
+enum TileMark {
+    /// The sequence was empty: rewinding is a reset.
+    Fresh,
+    Checkpoint(Checkpoint),
+    /// No rewind possible (picture in flight, or the checkpoint failed).
+    None,
 }
 
 /// Round 9: everything needed to drop the unaccepted tail of a verify pass.
@@ -148,7 +159,79 @@ impl Checkpoint {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+
+    /// Round 11: write the checkpoint into a multi-point snapshot. Together
+    /// with the full state of the same sequence (written before it), a later
+    /// load can return exactly to this point: the KV caches are truncated to
+    /// the recorded lengths and the DeltaNet / convolution / PLE states,
+    /// which cannot be truncated, are replaced by the copies taken here.
+    pub fn write_to(&self, out: &mut dyn io::Write) -> io::Result<()> {
+        use snapshot::{put_bytes, put_u64};
+        out.write_all(CHECKPOINT_TAG)?;
+        put_u64(out, self.position as u64)?;
+        put_u64(out, self.previous.len() as u64)?;
+        for &token in &self.previous {
+            put_u64(out, token as u64)?;
+        }
+        put_u64(out, self.rope_next as u64)?;
+        put_u64(out, self.attention.len() as u64)?;
+        for (block, mark) in &self.attention {
+            put_u64(out, *block as u64)?;
+            mark.write(out)?;
+        }
+        put_u64(out, self.delta.len() as u64)?;
+        for (block, bytes) in &self.delta {
+            put_u64(out, *block as u64)?;
+            put_bytes(out, bytes)?;
+        }
+        put_bytes(out, &self.ple)
+    }
+
+    /// Round 11: read a checkpoint written by `write_to`. The result is only
+    /// valid for the sequence of the same snapshot file; `restore_checkpoint`
+    /// still checks that it lies inside the current sequence.
+    pub fn read_from(input: &mut dyn io::Read) -> io::Result<Self> {
+        use snapshot::{bad, get_bytes, get_u64};
+        let mut tag = [0u8; 8];
+        input.read_exact(&mut tag)?;
+        if &tag != CHECKPOINT_TAG {
+            return Err(bad("not a checkpoint record"));
+        }
+        let position = get_u64(input)? as usize;
+        let mut previous = [0u32; exp::PLE_NGRAM - 1];
+        if get_u64(input)? as usize != previous.len() {
+            return Err(bad("checkpoint n-gram width"));
+        }
+        for slot in previous.iter_mut() {
+            *slot = get_u64(input)? as u32;
+        }
+        let rope_next = get_u64(input)? as u32;
+        let count = get_u64(input)? as usize;
+        if count > 4096 {
+            return Err(bad("checkpoint attention count"));
+        }
+        let mut attention = Vec::with_capacity(count);
+        for _ in 0..count {
+            let block = get_u64(input)? as usize;
+            attention.push((block, attention::Mark::read(input)?));
+        }
+        let count = get_u64(input)? as usize;
+        if count > 4096 {
+            return Err(bad("checkpoint delta count"));
+        }
+        let mut delta = Vec::with_capacity(count);
+        for _ in 0..count {
+            let block = get_u64(input)? as usize;
+            delta.push((block, get_bytes(input)?));
+        }
+        let ple = get_bytes(input)?;
+        let bytes = delta.iter().map(|(_, b)| b.len()).sum::<usize>() + ple.len();
+        Ok(Self { position, previous, rope_next, attention, delta, ple, bytes })
+    }
 }
+
+/// Round 11: record tag of a checkpoint inside a multi-point snapshot.
+const CHECKPOINT_TAG: &[u8; 8] = b"NOVACKP1";
 
 /// Round 9: per-lane buffers of the verify pass.
 #[derive(Default)]
@@ -192,6 +275,26 @@ pub struct BatchCounters {
     /// Round 10.3: routed-expert picks of rejected draft lanes that were
     /// kept out of the usage statistics (hot placement and the saved hot list).
     pub dropped_lane_uses: u64,
+}
+
+/// r10.5: counters of the prompt VRAM fallback (telemetry, engine lifetime).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PrefillFallback {
+    /// Tile attempts retried after running out of VRAM (any rung).
+    pub retries: u64,
+    /// Tiles halved.
+    pub halvings: u64,
+    /// Tiles run with the reserve lowered to its floor.
+    pub floor_tiles: u64,
+    /// Prompts finished on the CPU prompt path.
+    pub cpu_fallbacks: u64,
+    /// Prompts that failed even so.
+    pub failures: u64,
+    /// Preflight refusals (a weight did not fit before the tile started).
+    pub preflight_misses: u64,
+    /// Smallest tile a retry used (0: none yet) and the current tile cap.
+    pub smallest_tile: usize,
+    pub tile_cap: usize,
 }
 
 /// Picture tokens fed in place of word embeddings at cache indices
@@ -285,6 +388,7 @@ impl<'a> Forward<'a> {
             tap_log: Vec::new(),
             tap_first: 0,
             dflash: None,
+            tile_ladder: prefill::TileLadder::from_env(prefill::GROUPED_BATCH),
         })
     }
 
@@ -497,6 +601,9 @@ impl<'a> Forward<'a> {
 
     /// Consume prompt tokens. Grouped prefill commits only complete tiles.
     /// If evaluation fails after updating state, call `reset` before retrying.
+    ///
+    /// r10.5: a grouped GPU tile that runs out of VRAM is rewound and
+    /// retried down the `prefill::Rung` ladder instead of failing the prompt.
     pub fn advance_prompt(&mut self, tokens: &[u32]) -> io::Result<()> {
         self.scratch.moe.flush_victims(&mut self.reader)?;
         if self.needs_reset {
@@ -509,33 +616,193 @@ impl<'a> Forward<'a> {
             return Err(bad_input("token ID is outside the checkpoint vocabulary"));
         }
         let batch = self.prompt_batch_size();
+        let ladder_on = self.tile_ladder.enabled
+            && self.grouped_prefill.is_some()
+            && self.reader.has_gpu()
+            && std::env::var("NOVA_GPU_PREFILL").map_or(true, |value| value != "0");
+        if ladder_on && tokens.len() > 1 {
+            self.tile_ladder.begin_prompt();
+        }
+        let first = if ladder_on { self.tile_ladder.tile_len(batch, tokens.len()) } else { batch };
         if tokens.len() > 1 {
             self.reader
-                .begin_prefill(tokens.len().min(batch), self.position + tokens.len());
+                .begin_prefill(tokens.len().min(first), self.position + tokens.len());
         }
         let mut grouped = self.grouped_prefill.take();
         let mut mixer = self.prefill.take();
-        let result = tokens.chunks(batch).try_for_each(|tile| {
-            if tile.len() == 1 {
-                return self.advance(tile[0]);
-            }
-            if let Some(grouped) = &mut grouped {
-                grouped.advance(self, tile, mixer.as_deref_mut())?;
-            } else {
-                let work = mixer.as_mut().expect("a multi-token tile requires a prefill path");
-                let started = Instant::now();
-                work.prepare(&mut self.reader, &self.pool, tile)?;
-                profile::add(Phase::PrefillMixer, started);
-                profile::add(Phase::Mixer, started);
-                for (lane, &token) in tile.iter().enumerate() {
-                    self.step(token, None, Some(work.token(lane)))?;
+        let result = if ladder_on {
+            let tile = grouped.as_mut().expect("checked above");
+            let result = self.ladder_prompt(tokens, batch, tile, mixer.as_deref_mut());
+            tile.force_cpu = false;
+            self.reader.prefill_floor(false);
+            result
+        } else {
+            tokens.chunks(batch).try_for_each(|tile| {
+                if tile.len() == 1 {
+                    return self.advance(tile[0]);
                 }
-            }
-            Ok(())
-        });
+                if let Some(grouped) = &mut grouped {
+                    grouped.advance(self, tile, mixer.as_deref_mut())?;
+                } else {
+                    let work = mixer.as_mut().expect("a multi-token tile requires a prefill path");
+                    let started = Instant::now();
+                    work.prepare(&mut self.reader, &self.pool, tile)?;
+                    profile::add(Phase::PrefillMixer, started);
+                    profile::add(Phase::Mixer, started);
+                    for (lane, &token) in tile.iter().enumerate() {
+                        self.step(token, None, Some(work.token(lane)))?;
+                    }
+                }
+                Ok(())
+            })
+        };
         self.prefill = mixer;
         self.grouped_prefill = grouped;
         result
+    }
+
+    /// r10.5: grouped prompt tiles with the VRAM fallback ladder.
+    fn ladder_prompt(
+        &mut self,
+        tokens: &[u32],
+        batch: usize,
+        grouped: &mut prefill::ExpertTile,
+        mut mixer: Option<&mut prefill::Scratch>,
+    ) -> io::Result<()> {
+        // Below this many tokens a tile is not checkpointed unless VRAM is
+        // tight (a checkpoint copies ~64 MiB of DeltaNet state).
+        let checkpoint_min = std::env::var("NOVA_PREFILL_CHECKPOINT_MIN")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(256);
+        let mut at = 0;
+        while at < tokens.len() {
+            let rest = &tokens[at..];
+            let mut attempt = prefill::Attempt::new(self.tile_ladder.tile_len(batch, rest.len()));
+            if attempt.tokens == 1 {
+                self.advance(rest[0])?;
+                at += 1;
+                continue;
+            }
+            // Weights first: a refusal here has changed nothing yet.
+            if !grouped.force_cpu {
+                loop {
+                    if self.reader.preflight_prefill_gpu()? {
+                        break;
+                    }
+                    self.tile_ladder.counters.preflight_misses += 1;
+                    let cpu_ok = self.cpu_prompt_ok();
+                    let rung = self.tile_ladder.next(&mut attempt, false, cpu_ok);
+                    eprintln!(
+                        "prefill fallback: weights of a {}-token tile at position {} do not fit in VRAM; next: {}",
+                        attempt.tokens,
+                        self.position,
+                        rung_text(rung)
+                    );
+                    match rung {
+                        prefill::Rung::Relieve => self.reader.prefill_relieve(256 << 20),
+                        prefill::Rung::Floor => {
+                            if !self.reader.prefill_floor(true) {
+                                attempt.floor = true;
+                            }
+                        }
+                        prefill::Rung::Cpu => {
+                            grouped.force_cpu = true;
+                            break;
+                        }
+                        prefill::Rung::Smaller(_) => {}
+                        prefill::Rung::Fail => {
+                            return Err(prefill::vram_unavailable(
+                                "the GPU prompt weights do not fit in VRAM and the sequence cannot move to the CPU",
+                            ));
+                        }
+                    }
+                }
+            }
+            loop {
+                let tight = self
+                    .reader
+                    .vram_above_reserve()
+                    .is_some_and(|free| free < 1536 << 20);
+                let mark = if grouped.force_cpu {
+                    TileMark::None
+                } else if self.position == 0 && self.media.is_none() {
+                    TileMark::Fresh
+                } else if self.media.is_none() && (attempt.tokens >= checkpoint_min || tight) {
+                    self.checkpoint().map_or(TileMark::None, TileMark::Checkpoint)
+                } else {
+                    TileMark::None
+                };
+                let tile = &rest[..attempt.tokens];
+                let error = match grouped.advance(self, tile, mixer.as_deref_mut()) {
+                    Ok(()) => {
+                        at += tile.len();
+                        if attempt.floor {
+                            self.reader.prefill_floor(false);
+                        }
+                        break;
+                    }
+                    Err(error) => error,
+                };
+                if error.kind() != io::ErrorKind::OutOfMemory || matches!(mark, TileMark::None) {
+                    return Err(error);
+                }
+                // Rewind to the start of the tile; the stage buffer goes too.
+                let _ = self.reader.stage_wait_gpu(true);
+                match &mark {
+                    TileMark::Fresh => {
+                        self.reset();
+                    }
+                    TileMark::Checkpoint(checkpoint) => {
+                        if let Err(rewind) = self.restore_checkpoint(checkpoint) {
+                            eprintln!("prefill fallback: rewind failed ({rewind}); the sequence was reset");
+                            return Err(error);
+                        }
+                    }
+                    TileMark::None => unreachable!("checked above"),
+                }
+                let cpu_ok = self.cpu_prompt_ok();
+                let rung = self.tile_ladder.next(&mut attempt, true, cpu_ok);
+                eprintln!(
+                    "prefill fallback: tile at position {} ran out of VRAM ({error}); next: {}",
+                    self.position,
+                    rung_text(rung)
+                );
+                match rung {
+                    prefill::Rung::Relieve | prefill::Rung::Smaller(_) => {
+                        self.reader.prefill_relieve(256 << 20);
+                    }
+                    prefill::Rung::Floor => {
+                        self.reader.prefill_relieve(256 << 20);
+                        if !self.reader.prefill_floor(true) {
+                            attempt.floor = true;
+                        }
+                    }
+                    prefill::Rung::Cpu => grouped.force_cpu = true,
+                    prefill::Rung::Fail => return Err(error),
+                }
+                // The scratch is sized again by the next tile.
+                self.reader
+                    .begin_prefill(attempt.tokens, self.position + rest.len());
+            }
+        }
+        Ok(())
+    }
+
+    /// r10.5: the CPU prompt path can carry on only while no DeltaNet state
+    /// of this sequence lives on the GPU (it cannot move back to the CPU).
+    fn cpu_prompt_ok(&self) -> bool {
+        std::env::var("NOVA_PREFILL_CPU_FALLBACK").map_or(true, |v| v != "0")
+            && self.media.is_none()
+            && self.layers.iter().all(|layer| match layer {
+                LayerState::Delta(state) => !state.on_gpu(),
+                LayerState::Attention(_) => true,
+            })
+    }
+
+    /// r10.5: counters of the prompt VRAM fallback.
+    pub fn prefill_fallback(&self) -> PrefillFallback {
+        self.tile_ladder.counters
     }
 
     /// Routed expert evaluations and distinct expert acquisitions in grouped prefill.
@@ -716,6 +983,23 @@ impl<'a> Forward<'a> {
         {
             return Err(io::Error::other("checkpoint is not behind the current sequence"));
         }
+        // Round 11: a checkpoint read from a file is checked against this
+        // sequence first (every layer kind matches and every mark lies inside
+        // its cache), so a mismatched record is refused before anything changes.
+        for (block, mark) in &checkpoint.attention {
+            match self.layers.get(*block) {
+                Some(LayerState::Attention(state)) if state.fits(mark) => {}
+                _ => return Err(io::Error::other("checkpoint does not fit this sequence")),
+            }
+        }
+        for (block, _) in &checkpoint.delta {
+            if !matches!(self.layers.get(*block), Some(LayerState::Delta(_))) {
+                return Err(io::Error::other("checkpoint does not fit this sequence"));
+            }
+        }
+        if checkpoint.attention.len() + checkpoint.delta.len() != self.layers.len() {
+            return Err(io::Error::other("checkpoint layer count"));
+        }
         self.batch_undo = None;
         self.scratch.moe.lane_uses.clear();
         for (block, mark) in &checkpoint.attention {
@@ -762,6 +1046,9 @@ impl<'a> Forward<'a> {
             }
         }
         self.ple.reset();
+        // r10.5: a prompt that ended in an error never reached a decode step;
+        // close it so its scratch is freed and new allocations are tried.
+        self.reader.abort_prefill();
         if self.reader.reset_gpu_state().is_err() {
             // CUDA is now disabled; the next sequence runs on the CPU.
         }
@@ -3299,6 +3586,52 @@ impl CausalConv {
 mod tests {
     use super::*;
 
+    fn sample_checkpoint() -> Checkpoint {
+        let state = attention::State::new();
+        Checkpoint {
+            position: 4321,
+            previous: [7; exp::PLE_NGRAM - 1],
+            rope_next: 4400,
+            attention: vec![(3, state.mark()), (7, state.mark())],
+            delta: vec![(0, vec![1, 2, 3]), (1, Vec::new()), (2, vec![9; 1000])],
+            ple: vec![5, 6],
+            bytes: 1005,
+        }
+    }
+
+    #[test]
+    fn checkpoint_record_round_trips() {
+        let cp = sample_checkpoint();
+        let mut bytes = Vec::new();
+        cp.write_to(&mut bytes).unwrap();
+        let back = Checkpoint::read_from(&mut bytes.as_slice()).unwrap();
+        assert_eq!(back.position, cp.position);
+        assert_eq!(back.previous, cp.previous);
+        assert_eq!(back.rope_next, cp.rope_next);
+        assert_eq!(back.delta, cp.delta);
+        assert_eq!(back.ple, cp.ple);
+        assert_eq!(back.bytes, cp.bytes);
+        assert_eq!(back.attention.iter().map(|(b, _)| *b).collect::<Vec<_>>(), vec![3, 7]);
+        // A second record follows the first exactly (records are self-delimiting).
+        let mut two = bytes.clone();
+        two.extend_from_slice(&bytes);
+        let mut input = two.as_slice();
+        Checkpoint::read_from(&mut input).unwrap();
+        Checkpoint::read_from(&mut input).unwrap();
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn checkpoint_record_rejects_damage() {
+        let mut bytes = Vec::new();
+        sample_checkpoint().write_to(&mut bytes).unwrap();
+        let mut bad_tag = bytes.clone();
+        bad_tag[0] ^= 1;
+        assert!(Checkpoint::read_from(&mut bad_tag.as_slice()).is_err());
+        let cut = &bytes[..bytes.len() - 1];
+        assert!(Checkpoint::read_from(&mut &cut[..]).is_err());
+    }
+
     #[test]
     fn dilated_conv_uses_oldest_to_newest_taps_after_wrap() {
         let mut conv = CausalConv::new(1, 2);
@@ -3339,4 +3672,15 @@ impl Drop for MoeScratch {
 
 fn hot_experts_path() -> Option<std::path::PathBuf> {
     std::env::var_os("NOVA_HOT_EXPERTS").map(std::path::PathBuf::from)
+}
+
+/// r10.5: log text of a fallback rung.
+fn rung_text(rung: prefill::Rung) -> String {
+    match rung {
+        prefill::Rung::Relieve => "retry the same tile after freeing VRAM".into(),
+        prefill::Rung::Smaller(tokens) => format!("retry with a {tokens}-token tile"),
+        prefill::Rung::Floor => "retry the minimum tile with the VRAM reserve at its floor".into(),
+        prefill::Rung::Cpu => "finish the prompt on the CPU prompt path".into(),
+        prefill::Rung::Fail => "give up (request fails, engine stays up)".into(),
+    }
 }

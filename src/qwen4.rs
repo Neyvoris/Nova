@@ -11,7 +11,7 @@ use std::{
 mod exp;
 mod forward;
 
-pub use forward::{BatchCounters, Checkpoint, DFlashCounters, ExpertStoreStats, Forward, DFLASH_BLOCK, DFLASH_TAP_BLOCKS, MAX_BATCH_LANES};
+pub use forward::{BatchCounters, Checkpoint, PrefillFallback, DFlashCounters, ExpertStoreStats, Forward, DFLASH_BLOCK, DFLASH_TAP_BLOCKS, MAX_BATCH_LANES};
 #[cfg(feature = "cuda")]
 pub use forward::{CudaOptions, CudaStats};
 
