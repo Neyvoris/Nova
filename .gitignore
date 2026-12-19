@@ -38,6 +38,7 @@
 /bench/**/runs/
 /bench/**/*.log
 /bench/**/last-test-result.txt
+/bench/**/last-*-result.txt
 /.omni-cache/
 *.log
 *.jsonl
