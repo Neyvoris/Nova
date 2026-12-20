@@ -28,6 +28,15 @@ Progress: forward hooks on vae.encoder / vae.decoder count the real per-tile, pe
 
 The memory model (bytes per sample pixel of a tile) is an ESTIMATE until a real run records
 the measured VAE peaks; wan_autotune stores those peaks and uses them when available.
+
+Round V18: the per-pixel constants are now derived from MEASURED peaks (2026-12-20 00:23 V15 auto run,
+832x480x49, auto plan 480x480 sample tiles, FP32): encode peak allocated 5.46 GiB with the high expert's
+streamer resident (~1.07 GiB) -> ~4.4 GiB for the VAE -> ~18,300 B/px; decode peak 5.38 GiB with the
+experts freed -> ~22,800 B/px. The old analytic values (9,216 / 13,824) underestimated both by ~1.7-2x,
+which is why a budget that "fitted" could still push the VAE into WDDM shared memory when another process
+held VRAM. The planner uses the kind-specific constant (encode or decode) and the caller passes a budget
+bounded by the PHYSICAL free VRAM (wan_memory), so under pressure it picks smaller tiles instead of
+spilling. In the normal case (nothing else on the GPU) the chosen plan is unchanged (480x480, 2 tiles).
 """
 from __future__ import annotations
 
@@ -39,8 +48,20 @@ GiB = 2 ** 30
 # ESTIMATE: peak bytes per sample pixel of one tile while decoding one latent frame (4 output frames)
 # in FP32. Derived from the decoder's widest full-resolution stage (up to 192 channels x (4+2 cached)
 # frames x 4 B, ~3 live tensors) -> ~13.8 KB/px. Encoder (1+4 frames, 96-384 ch, downsampling) ~ 9 KB/px.
-DECODE_BYTES_PER_PX = {"fp32": 13_824, "bf16": 6_912, "fp16": 6_912}
-ENCODE_BYTES_PER_PX = {"fp32": 9_216, "bf16": 4_608, "fp16": 4_608}
+DECODE_BYTES_PER_PX = {"fp32": 22_800, "bf16": 11_400, "fp16": 11_400}     # V18: MEASURED basis (fp32)
+ENCODE_BYTES_PER_PX = {"fp32": 18_300, "bf16": 9_150, "fp16": 9_150}      # V18: MEASURED basis (fp32)
+# bf16/fp16 = half of fp32: still an ESTIMATE (no reduced-precision VAE run measured yet)
+ANALYTIC_V14 = {"decode": 13_824, "encode": 9_216}                       # kept for comparison/tests
+# V19.1: allocator RESERVED / ALLOCATED under the hard cap, MEASURED in the V15 auto run (6.38 / 5.46). Without a cap
+# the caching allocator keeps growing: the 2026-12-20 02:21 VAE tile bench (no cap) reserved 7.97 GiB for the
+# 480x480 plan on an 8 GiB card while other apps held ~1.8 GiB -> WDDM put the rest in shared memory -> 114.7 s,
+# while the same 480x480 geometry decoded in 27.3 s in the V15 run (capped, nothing else on the GPU).
+RESERVED_FACTOR = 1.17
+# V19.1 tile-bench evidence (decode, 832x480x49, fp32, MEASURED 2026-12-20 02:21, NO hard cap, ~1.8 GiB VRAM held by
+# other apps): tile -> (seconds, peak allocated GiB, peak reserved GiB). Kept as data for docs/tests; the planner
+# does not hard-code "384 is fastest": the slowdown follows reserved memory beyond the physically free VRAM.
+TILE_BENCH_20261220 = {"384x384": (32.55, 3.76, 4.91), "416x416": (39.24, 4.32, 5.73),
+                       "448x448": (48.11, 4.94, 6.71), "480x480": (114.74, 5.46, 7.97)}
 VAE_WEIGHTS = {"fp32": 0.48 * GiB, "bf16": 0.24 * GiB, "fp16": 0.24 * GiB}
 DEFAULT_TILE = (256, 256, 192, 192)
 SPATIAL = 8                       # Wan 2.1 VAE spatial compression
@@ -134,12 +155,14 @@ def candidates(h: int, w: int, overlap: int = 64, max_splits: int = 8):
 
 
 def tile_plan(width: int, height: int, mode: str = "default", budget_gb: float | None = None,
-              dtype: str = "fp32", overlap: int = 64, exclude: set | None = None) -> TilePlan:
+              dtype: str = "fp32", overlap: int = 64, exclude: set | None = None, kind: str = "decode") -> TilePlan:
     """Pure geometry + memory estimate (CPU-testable). budget_gb = VRAM the VAE may use."""
     h, w = int(height), int(width)
     exclude = exclude or set()
     if mode == "default":
         return default_plan(h, w, dtype)
+    if mode in ("measured", "v19", "full"):
+        return measured_plan(w, h, budget_gb, dtype, overlap, exclude, kind, allow_full=mode == "full")
     if mode not in ("auto", "off"):
         size, _, ov = str(mode).partition(":")
         th, _, tw = size.lower().partition("x")
@@ -149,7 +172,8 @@ def tile_plan(width: int, height: int, mode: str = "default", budget_gb: float |
             raise ValueError(f"--vae-tiling {mode}: tile must be larger than the overlap")
         return _plan(mode, h, w, th, tw, th - ov, tw - ov, ov, dtype)
     budget = (budget_gb if budget_gb is not None else 4.0) * GiB
-    limit_px = max((budget - VAE_WEIGHTS[dtype]) / DECODE_BYTES_PER_PX[dtype], 0)
+    per_px = (ENCODE_BYTES_PER_PX if kind == "encode" else DECODE_BYTES_PER_PX)[dtype]
+    limit_px = max((budget - VAE_WEIGHTS[dtype]) / per_px, 0)
     if mode == "off" and h * w <= limit_px and (h, w, h, w) not in exclude:
         return _plan("off", h, w, h, w, h, w, 0, dtype, tiling=False)
     best = None
@@ -173,6 +197,47 @@ def tile_plan(width: int, height: int, mode: str = "default", budget_gb: float |
     if p.area_factor >= d.area_factor:
         d.notes = "auto: default tiles are already the cheapest that fit"
         return d
+    return p
+
+
+def tile_reserved_gb(px: int, dtype: str = "fp32", kind: str = "decode") -> float:
+    """Expected peak RESERVED memory of one tile under the hard cap (MEASURED per-pixel basis x measured
+    reserved/allocated factor), weights included."""
+    per_px = (ENCODE_BYTES_PER_PX if kind == "encode" else DECODE_BYTES_PER_PX)[dtype]
+    return (px * per_px * RESERVED_FACTOR + VAE_WEIGHTS[dtype]) / GiB
+
+
+def measured_plan(width: int, height: int, budget_gb: float | None, dtype: str = "fp32", overlap: int = 64,
+                  exclude: set | None = None, kind: str = "decode", allow_full: bool = False) -> TilePlan:
+    """V19.1 resolution-aware tiles: the fewest computed pixels (lowest overlap work) whose expected RESERVED
+    memory fits the budget the caller computed from PHYSICALLY free VRAM (wan_memory.vae_budget). Rectangular
+    tiles come from even splits (no sliver tiles). allow_full: also accept one full-frame tile (no seams;
+    EXPERIMENTAL, only when it fits the same reserved-memory test)."""
+    h, w = int(height), int(width)
+    exclude = exclude or set()
+    budget = budget_gb if budget_gb is not None else 4.0
+    best = None
+    for nh, nw, th, tw, sh, sw in candidates(h, w, overlap):
+        if (th, tw, sh, sw) in exclude:
+            continue
+        tiled = nh > 1 or nw > 1
+        if not tiled and not allow_full:
+            continue
+        px = min(th, h) * min(tw, w)
+        if tile_reserved_gb(px, dtype, kind) > budget:
+            continue
+        p = _plan("full" if not tiled else "measured", h, w, th, tw, sh, sw, overlap if tiled else 0, dtype,
+                  tiling=tiled)
+        key = (p.area_factor, p.tiles)
+        if best is None or key < best[0]:
+            best = (key, p)
+    if best is None:
+        p = default_plan(h, w, dtype)
+        p.notes = f"measured: no tile fits {budget:.2f} GiB of reserved memory; using default 256 px tiles"
+        return p
+    p = best[1]
+    p.notes = (f"measured: expected reserved {tile_reserved_gb(min(p.tile_h, h) * min(p.tile_w, w), dtype, kind):.2f} "
+               f"GiB <= budget {budget:.2f} GiB (ESTIMATE from measured per-pixel peaks)")
     return p
 
 
@@ -200,12 +265,18 @@ class Progress:
         self.total = 0
         self.done = 0
         self.t0 = None
+        self.tiles = self.chunks = None
         self.handles = [vae.encoder.register_forward_hook(self._hook("encode")),
                         vae.decoder.register_forward_hook(self._hook("decode"))]
         self.log = []
 
-    def begin(self, kind: str, total: int) -> None:
+    def begin(self, kind: str, total: int, tiles: int | None = None) -> None:
         self.kind, self.total, self.done, self.t0 = kind, max(int(total), 1), 0, time.perf_counter()
+        self.tiles = max(int(tiles), 1) if tiles else None
+        self.chunks = max(self.total // self.tiles, 1) if self.tiles else None
+        if self.tel is not None and hasattr(self.tel, "vae_progress"):
+            self.tel.vae_progress(kind, 0, self.total, None, tile=1 if self.tiles else None, tiles=self.tiles,
+                                  chunk=0 if self.chunks else None, chunks=self.chunks)
 
     def _hook(self, kind):
         def post(module, args, out):
@@ -214,7 +285,16 @@ class Progress:
             self.done += 1
             el = time.perf_counter() - self.t0
             eta = el / self.done * max(self.total - self.done, 0)
-            if self.tel is not None:
+            if self.tel is not None and hasattr(self.tel, "vae_progress"):
+                # diffusers walks tiles row by row and, inside a tile, every temporal chunk (latent frame)
+                tile = chunk = None
+                if self.tiles:
+                    tile = min(self.done // self.chunks + (1 if self.done % self.chunks else 0), self.tiles)
+                    tile = max(tile, 1)
+                    chunk = self.done - (tile - 1) * self.chunks
+                self.tel.vae_progress(kind, self.done, self.total, eta, tile=tile, tiles=self.tiles,
+                                      chunk=chunk, chunks=self.chunks)
+            elif self.tel is not None:
                 self.tel.progress(detail=f"VAE {kind} {self.done}/{self.total}", vae_done=self.done,
                                   vae_total=self.total, vae_eta_s=round(eta, 1))
             if self.report is not None:
@@ -250,12 +330,13 @@ def run_adaptive(vae, fn, width: int, height: int, frames: int, kind: str, mode:
 
     rec = {"kind": kind, "mode": mode, "dtype": dtype, "attempts": []}
     tried = set()
-    plan = first_plan or tile_plan(width, height, mode, budget_gb, dtype)
+    plan = first_plan or tile_plan(width, height, mode, budget_gb, dtype, kind=kind)
+    rec["budget_gb"] = round(budget_gb, 2)
     while True:
         apply(vae, plan)
         tried.add((plan.tile_h, plan.tile_w, plan.stride_h, plan.stride_w))
         if progress is not None:
-            progress.begin(kind, calls_for(plan, frames, kind))
+            progress.begin(kind, calls_for(plan, frames, kind), tiles=plan.tiles)
         t0 = time.perf_counter()
         try:
             out = fn()
@@ -272,7 +353,8 @@ def run_adaptive(vae, fn, width: int, height: int, frames: int, kind: str, mode:
             torch.cuda.empty_cache()
             if plan.mode == "default":
                 raise
-            nxt = tile_plan(width, height, "auto", budget_gb * 0.7, dtype, exclude=tried)
+            fb_mode = "measured" if mode in ("measured", "v19", "full") else "auto"
+            nxt = tile_plan(width, height, fb_mode, budget_gb * 0.7, dtype, exclude=tried, kind=kind)
             if (nxt.tile_h, nxt.tile_w, nxt.stride_h, nxt.stride_w) in tried:
                 nxt = default_plan(height, width, dtype)
             log(f"VAE {kind}: CUDA OOM with {plan.tile_h}x{plan.tile_w} tiles ({error.__class__.__name__}); "

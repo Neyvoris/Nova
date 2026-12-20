@@ -160,6 +160,32 @@ class VramGovernor:
             self.log(f"VRAM governor: budget {budget:.2f} GiB (soft, no hard cap)")
         return budget
 
+    def tighten(self, physical_gb: float, floor_gb: float = 3.5, device=None) -> float:
+        """V19.1: lower the hard cap to what is PHYSICALLY free (total - other processes - reserve, from
+        wan_memory). cudaMemGetInfo under WDDM reports the budget WDDM is willing to give, not free VRAM: on
+        2026-12-20 02:06 it said 6.94 GiB free while other apps held 1.8 GiB, the cap became 6.44 GiB, the
+        caching allocator grew to 5.99 GiB reserved for 3.42 GiB allocated and the process spilled 1.83 GiB into
+        shared memory. Under a cap at the physical limit the allocator frees cached blocks and retries
+        instead of growing into shared memory. Below floor_gb the cap is kept (a warning is all we can do)."""
+        import torch
+
+        if self.budget_gb is None or physical_gb >= self.budget_gb:
+            return self.budget_gb
+        if physical_gb < floor_gb:
+            # a cap this low would turn the run into a certain OOM; keep the cap, the memory manager warns
+            self.log(f"VRAM governor: only {physical_gb:.2f} GiB physically free (< {floor_gb} GiB floor); cap kept "
+                     f"at {self.budget_gb:.2f} GiB, shared-memory spill is likely: close GPU-heavy apps")
+            return self.budget_gb
+        new = physical_gb
+        self.budget_gb = new
+        if self.hard_cap and torch.cuda.is_available() and self.total_gb:
+            dev = torch.device(device) if device is not None else torch.device("cuda")
+            idx = dev.index if dev.index is not None else torch.cuda.current_device()
+            torch.cuda.set_per_process_memory_fraction(max(min(new / self.total_gb, 1.0), 0.05), idx)
+        self.log(f"VRAM governor: hard cap lowered to {new:.2f} GiB (physically free VRAM {physical_gb:.2f} GiB: "
+                 "other processes hold the rest)")
+        return new
+
     def require(self, p: Plan) -> None:
         if not p.fits:
             raise InsufficientVram(

@@ -138,6 +138,7 @@ tr.sel td { background: color-mix(in srgb, var(--series-1) 12%, transparent); }
   </header>
   <button type="button" class="pill" id="chat-mode" aria-pressed="true">Live chat</button>
   <div id="run-progress"></div>
+  <section id="video-live"></section>
   <section class="tiles" id="tiles"></section>
 
   <section class="grid">
@@ -617,5 +618,7 @@ connectStream();
 requestAnimationFrame(clockFrame);
 addEventListener('resize', () => { document.querySelectorAll('.chart').forEach(c => c._key = c._key); lastState && render(lastState); });
 </script>
+<script src="/wan_live_card.js"></script>
+<script>NovaVideoLive.mount(document.getElementById('video-live'), '/api/video', 1000);</script>
 </body>
 </html>

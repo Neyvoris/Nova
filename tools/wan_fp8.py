@@ -205,3 +205,49 @@ def summary_line(s: dict | None = None) -> str:
         return (f"FP8 GEMM {s['fp8_gemm']}, BF16 fallback {s['bf16_fallback']} {s['reasons'] or ''}, "
                 f"share {s.get('fp8_share')}")
     return f"BF16 dequant matmuls {s.get('bf16_dequant', 0)}"
+
+
+# ------------------------------------------------------------------ V19.1: activation scale without the abs copy
+def fast_amax_scale(tensor, dtype):
+    """Per-tensor FP8 scale identical to comfy_kitchen's `torch.amax(tensor.abs()) / finfo(dtype).max`.
+
+    The stock expression materialises tensor.abs(): a full BF16 copy of the activation (e.g. 20280 x 13824 x 2 B
+    = 560 MB for an FFN input at 832x480x49) written and read once more, before one reduction. aminmax reads the
+    activation once and writes two scalars. max(|min|, |max|) == max(|x|) exactly (abs is exact), and the division
+    happens in the same dtype, so the scale and therefore the FP8 activations are bit-identical."""
+    import torch
+
+    mn, mx = torch.aminmax(tensor)
+    return torch.maximum(mn.abs(), mx.abs()) / torch.finfo(dtype).max
+
+
+def install_fast_amax(log=print) -> bool:
+    """Patch comfy_kitchen's TensorCoreFP8Layout.quantize for dynamic (scale=None/'recalculate') activation scales.
+    Static scales stored in the checkpoint are untouched. Any error inside the fast path falls back to the stock
+    method for that call. Returns True when installed."""
+    try:
+        from comfy_kitchen.tensor.fp8 import TensorCoreFP8Layout
+    except Exception as error:
+        log(f"FP8 fast amax not installed ({type(error).__name__}: {error})")
+        return False
+    if getattr(TensorCoreFP8Layout, "_nova_fast_amax", False):
+        return True
+    original = TensorCoreFP8Layout.quantize.__func__
+
+    def quantize(cls, tensor, scale=None, dtype=None, **kwargs):
+        import torch
+
+        dtype = dtype or torch.float8_e4m3fn
+        if (scale is None or (isinstance(scale, str) and scale == "recalculate")) and tensor.is_cuda:
+            try:
+                scale = fast_amax_scale(tensor, dtype)
+                STATS["fast_amax"] = STATS.get("fast_amax", 0) + 1
+            except Exception:
+                scale = None
+        return original(cls, tensor, scale=scale, dtype=dtype, **kwargs)
+
+    TensorCoreFP8Layout.quantize = classmethod(quantize)
+    TensorCoreFP8Layout._nova_fast_amax = True
+    TensorCoreFP8Layout._nova_original_quantize = original
+    log("FP8 activation scale: single-pass aminmax (bit-identical to amax(abs(x)), no activation-sized copy)")
+    return True

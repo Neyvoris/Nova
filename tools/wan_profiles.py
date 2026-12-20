@@ -16,6 +16,13 @@ profile itself is the explicit approximate choice (turbo-fp8) or --allow-approxi
              the same resolution/frames; --quality-pref (exact | balanced | fast) bounds it. Only
              exact knobs unless --quality-pref fast. EXPERIMENTAL until benchmarked.
 
+  v19.1      Round V19.1 (2026-12-20) performance profile for 8 GB cards, tuned for 720x320 but valid for any size:
+             custom streamer (0 resident blocks, 2 slots: the V18.1 safe start), cuDNN SDPA, FP8 tensor-core matmul
+             with the single-pass activation scale (APPROXIMATE: same FP8 math as the measured-fastest V15/V18 Auto
+             Fast runs), eager expert release, VAE in FP32 with MEASURED-memory tile selection, hard VRAM cap at the
+             physically free VRAM, conditioning-latent cache. Selecting it is the explicit approximate choice.
+  v19.1-exact  the same without FP8 matmul (BF16 compute, exact checkpoint values).
+
 Fallbacks (automatic, logged, counted in the job meta under "fallbacks"):
   cuDNN attention unavailable or refusing a shape -> memory-efficient SDPA (exact)
   custom streamer cannot start (no CUDA / pinned memory refused) -> diffusers block streaming
@@ -30,15 +37,29 @@ PROFILES: dict[str, dict] = {
     "turbo-fp8": {"engine": "optimized", "weight_stream": "custom", "attention": "cudnn", "fp8_matmul": True,
                   "allow_approximate": True, "expert_release": "eager"},
     "auto": {"engine": "optimized"},
+    "v19.1": {"engine": "optimized", "weight_stream": "custom", "attention": "cudnn", "fp8_matmul": True,
+              "allow_approximate": True, "expert_release": "eager", "chunk": "auto-max", "resident_blocks": 0,
+              "residency": "off", "stream_slots": 2, "vae_tiling": "measured", "vae_dtype": "fp32",
+              "memory_aware_vae": "on", "physical_cap": "on", "fp8_amax": "fast", "cond_cache": "on",
+              "frame_convert": "gpu"},
+    "v19.1-exact": {"engine": "optimized", "weight_stream": "custom", "attention": "cudnn", "fp8_matmul": False,
+                    "expert_release": "eager", "chunk": "auto-max", "resident_blocks": 0, "residency": "off",
+                    "stream_slots": 2, "vae_tiling": "measured", "vae_dtype": "fp32", "memory_aware_vae": "on",
+                    "physical_cap": "on", "cond_cache": "on", "frame_convert": "gpu"},
 }
 ALIASES = {"turbo": "turbo-fp8", "turbo_fp8": "turbo-fp8", "fp8": "turbo-fp8", "exact": "quality",
-           "default": "quality", "": "quality", None: "quality"}
-APPROXIMATE = {"turbo-fp8"}
+           "default": "quality", "": "quality", None: "quality", "v19": "v19.1", "v19-1": "v19.1",
+           "v19_1": "v19.1", "v19.1-fp8": "v19.1", "v19-1-exact": "v19.1-exact"}
+APPROXIMATE = {"turbo-fp8", "v19.1"}
 DESCRIPTIONS = {
     "quality": "exact optimized engine (existing defaults)",
     "balanced": "custom streaming + cuDNN attention + BF16 (exact math)",
     "turbo-fp8": "custom streaming + cuDNN attention + FP8 matmul (APPROXIMATE)",
     "auto": "auto performance controller (EXPERIMENTAL)",
+    "v19.1": "V19.1: custom streaming (0 resident, 2 slots) + cuDNN + FP8 matmul (APPROXIMATE) + measured VAE tiles "
+             "+ physical VRAM cap + conditioning cache",
+    "v19.1-exact": "V19.1 without FP8: custom streaming + cuDNN + BF16 (exact math) + measured VAE tiles + physical cap "
+                   "+ conditioning cache",
 }
 
 
@@ -113,4 +134,12 @@ def active_optimizations(args, resolved: dict | None = None) -> list[str]:
         out.append(f"VAE {args.vae_dtype} (approximate)")
     if getattr(args, "embed_cache", "on") == "on":
         out.append("prompt embedding cache")
+    if getattr(args, "cond_cache", "off") == "on":
+        out.append("conditioning-latent cache")
+    if getattr(args, "physical_cap", "off") == "on":
+        out.append("hard cap at physical VRAM")
+    if r.get("fp8_fast_amax"):
+        out.append("FP8 single-pass amax")
+    if getattr(args, "expert_prefetch", "off") == "on":
+        out.append("expert file prefetch (EXPERIMENTAL)")
     return out

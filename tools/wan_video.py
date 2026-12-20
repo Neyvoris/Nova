@@ -99,6 +99,27 @@ DEFAULT_NEGATIVE = (
 
 
 # ----------------------------------------------------------------- helpers
+_LIVE = {"console": None, "file": None}     # V16: in-process CMD dashboard (direct runs in a console)
+
+
+def _live_print(line: str) -> None:
+    con = _LIVE["console"]
+    fh = _LIVE["file"]
+    if fh is not None:
+        try:
+            fh.write(line + "\n")
+            fh.flush()
+        except (OSError, ValueError):
+            pass
+    if con is None:
+        print(line, flush=True)
+        return
+    import shutil
+
+    cols = shutil.get_terminal_size((80, 30)).columns
+    con.print_above(line if len(line) < cols else line[:max(cols - 4, 20)] + "...")
+
+
 def log(msg: str) -> None:
     stamp = time.strftime("%H:%M:%S")
     extra = ""
@@ -115,7 +136,7 @@ def log(msg: str) -> None:
                           f" (peak {torch.cuda.max_memory_allocated() / 2**30:.2f})")
     except Exception:
         pass
-    print(f"[{stamp}] {msg}{extra}", flush=True)
+    _live_print(f"[{stamp}] {msg}{extra}")
 
 
 def read_header(path: Path) -> dict:
@@ -471,8 +492,108 @@ def save_video(frames, out: Path, fps: int, encoder: str = "x264", log=log) -> s
             return "nvenc"
         except Exception as error:  # driver/ffmpeg build without NVENC: fall back, never fail the job
             log(f"NVENC export failed ({error}); falling back to x264")
-    export_to_video(list(np.asarray(frames)), str(out), fps=fps)
+    frames = np.asarray(frames)
+    if frames.dtype == np.uint8:
+        # V18: frames already converted on the GPU (frames_to_uint8). Same writer and parameters as
+        # diffusers.utils.export_to_video (quality 5, bitrate None, macro_block_size 16).
+        import imageio
+
+        with imageio.get_writer(str(out), fps=fps, quality=5.0, bitrate=None, macro_block_size=16) as w:
+            for f in frames:
+                w.append_data(f)
+        return "x264"
+    export_to_video(list(frames), str(out), fps=fps)
     return "x264"
+
+
+def frames_to_uint8(video_processor, video):
+    """V18: decoded video tensor (B, C, F, H, W) in [-1, 1] -> (F, H, W, C) uint8 numpy, converted on the GPU.
+
+    Bit-identical to postprocess_video(output_type="np") followed by export_to_video's
+    (frame * 255).astype(uint8): the same float32 denormalize ((x * 0.5 + 0.5).clamp(0, 1), two separate
+    kernels, no FMA), the same IEEE float32 multiply by 255 and the same truncating cast. It moves 1 byte per
+    sample to the CPU instead of 4 and skips a float numpy pass over the whole video."""
+    import torch
+
+    pt = video_processor.postprocess_video(video.float(), output_type="pt")[0]      # (F, C, H, W), [0, 1]
+    u8 = (pt * 255).to(torch.uint8)
+    return u8.permute(0, 2, 3, 1).contiguous().cpu().numpy()
+
+
+def verify_mp4(path: Path) -> dict:
+    """V16: 100 % only after the MP4 exists, is not empty and starts with an ISO-BMFF 'ftyp' box."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as fh:
+            head = fh.read(12)
+    except OSError as error:
+        return {"ok": False, "why": f"{type(error).__name__}: {error}"}
+    if size < 1024:
+        return {"ok": False, "why": f"file too small ({size} bytes)", "bytes": size}
+    if head[4:8] != b"ftyp":
+        return {"ok": False, "why": "no MP4 'ftyp' header", "bytes": size}
+    return {"ok": True, "bytes": size}
+
+
+def _profile_label(args) -> str:
+    sp = str(getattr(args, "speed_profile", "quality"))
+    if sp == "auto":
+        return "Auto " + str(getattr(args, "quality_pref", "exact")).title()
+    return {"quality": "Quality", "balanced": "Balanced", "turbo-fp8": "Turbo FP8"}.get(sp, sp.title())
+
+
+def _run_info(args) -> dict:
+    env = os.environ
+    info = {"model": "Wan 2.2 I2V A14B FP8" + (" + LightX2V" if args.lightx2v else ""),
+            "profile_label": env.get("NOVA_BENCH_PROFILE") or _profile_label(args),
+            "width": snap(args.width), "height": snap(args.height), "frames": ((args.frames - 1) // 4) * 4 + 1,
+            "fps": args.fps, "steps": args.steps, "seed": args.seed, "engine_kind": args.engine}
+    if env.get("NOVA_BENCH_TOTAL"):
+        try:
+            info.update(bench_id=env.get("NOVA_BENCH_ID"), bench_index=int(env.get("NOVA_BENCH_INDEX", "0")),
+                        bench_total=int(env["NOVA_BENCH_TOTAL"]), bench_label=env.get("NOVA_BENCH_LABEL", ""))
+        except ValueError:
+            pass
+    return info
+
+
+def _start_console(tel, out: Path, hooks: dict, args):
+    """In-process dashboard only for a direct run in an interactive console (not under the bench, which draws
+    its own, not under the media controller, not when redirected)."""
+    if hooks or getattr(args, "live", "auto") == "off" or not tel.live:
+        return None
+    try:
+        if not sys.stdout.isatty():
+            return None
+        import wan_console
+
+        if wan_console.detect_mode(sys.stdout) != "fancy":
+            return None
+        logs = OUT_DIR / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        _LIVE["file"] = open(logs / f"{out.stem}.log", "a", encoding="utf-8")
+        con = wan_console.LiveConsole(lambda: (tel.last_hb, None, {"job": out.stem}), interval=0.5).start()
+        _LIVE["console"] = con
+        con.print_above(f"Full log: {logs / (out.stem + '.log')}")
+        return con
+    except Exception:
+        return None
+
+
+def _stop_console() -> None:
+    con, fh = _LIVE["console"], _LIVE["file"]
+    _LIVE["console"] = None
+    if con is not None:
+        try:
+            con.stop(final_draw=True)
+        except Exception:
+            pass
+    _LIVE["file"] = None
+    if fh is not None:
+        try:
+            fh.close()
+        except OSError:
+            pass
 
 
 def generate(args, paths: dict | None = None, hooks: dict | None = None) -> Path:
@@ -490,10 +611,14 @@ def generate(args, paths: dict | None = None, hooks: dict | None = None) -> Path
     optimized = args.engine == "optimized"
     out = _out_base(args)
     out.parent.mkdir(parents=True, exist_ok=True)
+    import wan_live
+
     tel = wan_telemetry.Telemetry(out.with_suffix(""), level=args.profile, heartbeat_s=args.heartbeat_s,
                                   shared_limit_gb=args.shared_limit_gb, on_shared=args.on_shared_memory,
-                                  job=hooks.get("job", out.stem), stall_s=args.stall_s, log=log)
+                                  job=hooks.get("job", out.stem), stall_s=args.stall_s, log=log,
+                                  run_info=_run_info(args), origin_wall=wan_live.process_created())
     tel.start_heartbeat()
+    _start_console(tel, out, hooks, args)
     FP8_STATS.update(on=args.profile == "detailed", calls=0, bytes=0)
 
     def cancelled():
@@ -508,14 +633,55 @@ def generate(args, paths: dict | None = None, hooks: dict | None = None) -> Path
 
     try:
         result = _generate(args, paths or {}, hooks, tel, stage, cancelled, optimized, out)
-        summary = tel.finish(True, meta=_meta(args))
+        summary = tel.finish(True, meta=_meta(args), result=getattr(tel, "final_result", None))
         _record_history(args, out, summary, ok=True)
         return result
     except BaseException as error:
-        summary = tel.finish(False, error=f"{type(error).__name__}: {error}", meta=_meta(args))
-        if not isinstance(error, (Cancelled, KeyboardInterrupt)):
+        stopped = isinstance(error, (Cancelled, KeyboardInterrupt))
+        summary = tel.finish(False, error="Cancelled by the user" if stopped else f"{type(error).__name__}: {error}",
+                             meta=_meta(args), cancelled=stopped)
+        if not stopped:
             _record_history(args, out, summary, ok=False, error=f"{type(error).__name__}: {error}")
         raise
+    finally:
+        _stop_console()
+        _cleanup_gpu(log)
+
+
+def _stream_totals(streamer_stats, tel) -> dict:
+    """V19.1 report fields: total host->device weight transfer and the GPU time spent waiting for weights
+    (MEASURED by the streamer's counters/events; empty when the diffusers streamer was used)."""
+    out = {}
+    try:
+        c = getattr(tel, "counters", {}) or {}
+        if c.get("h2d_bytes"):
+            out["h2d_gib"] = round(c["h2d_bytes"] / 2**30, 2)
+        if c.get("h2d_host_ms") is not None:
+            out["h2d_host_s"] = round(c["h2d_host_ms"] / 1000, 2)
+        for k in ("bubble_ms", "wait_ms", "gpu_wait_ms"):
+            if c.get(k) is not None:
+                out[k.replace("_ms", "_s")] = round(c[k] / 1000, 2)
+        if isinstance(streamer_stats, dict):
+            for k in ("staging_copy_ms", "staging_wait_ms"):
+                if streamer_stats.get(k) is not None:
+                    out[k.replace("_ms", "_s")] = round(streamer_stats[k] / 1000, 2)
+    except Exception:
+        pass
+    return out
+
+
+def _cleanup_gpu(log=log) -> None:
+    """V19.1: return cached VRAM and collect reference cycles after every job, successful or failed (the worker
+    process may run another job; a failed job used to leave its allocator cache behind)."""
+    try:
+        gc.collect()
+        if "torch" in sys.modules:
+            import torch
+
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
+                torch.cuda.empty_cache()
+    except Exception as error:
+        log(f"GPU cleanup skipped ({type(error).__name__}: {error})")
 
 
 def _meta(args) -> dict:
@@ -536,6 +702,7 @@ def _record_history(args, out: Path, summary: dict | None, ok: bool, error: str 
         if summary:
             meta.setdefault("stage_seconds", {k: v.get("host_s") for k, v in (summary.get("stages") or {}).items()})
             meta["peak_rss_gb"] = (summary.get("peaks") or {}).get("rss_gb", meta.get("peak_rss_gb"))
+            meta["peak_shared_gb"] = (summary.get("peaks") or {}).get("gpu_shared_gb")
             blocks = summary.get("blocks") or {}
             if blocks.get("bubble_ms"):
                 meta["bubble_ms_mean"] = blocks["bubble_ms"].get("mean")
@@ -545,6 +712,10 @@ def _record_history(args, out: Path, summary: dict | None, ok: bool, error: str 
         rec["job"] = out.stem
         if error:
             rec["error"] = error[:300]
+        why = wan_autotune.rejection(rec, wan_autotune.load())
+        if why:
+            rec["rejected"] = why            # V19.1: never selected again by the auto controller
+            log(f"Performance history: this configuration is marked REJECTED ({why})")
         wan_autotune.append(rec)
     except Exception as exc:
         log(f"Performance history not updated ({type(exc).__name__}: {exc})")
@@ -654,6 +825,20 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
         gov = wan_vram.VramGovernor(cap_gb=args.vram_cap, margin_gb=args.vram_margin, hard_cap=args.hard_cap,
                                     log=log)
         budget = gov.setup(device)
+    # V17: adaptive memory manager (measures; never closes apps or touches pagefile/driver/registry)
+    import wan_memory
+
+    mm = wan_memory.MemoryManager(device if cuda else None, budget, log=log, tel=tel, guard=args.memory_guard)
+    ram0 = mm.ram()
+    records["ram_avail_start_gb"] = ram0.get("ram_avail_gb")
+    if cuda:
+        mm.report_consumers()
+    mm.preflight("start", need_ram_gb=wan_memory.EXPERT_RAM_GB)
+    phys0 = mm.physical_budget() if cuda else None
+    if cuda and args.physical_cap == "on" and phys0 is not None and budget is not None and phys0 < budget:
+        budget = gov.tighten(phys0, device=device)
+        mm.budget = budget
+        records["physical_cap_gb"] = round(budget, 2)
 
     # V15: auto performance controller (explicit flags win; exact unless --quality-pref says otherwise)
     autotune_rec = None
@@ -667,8 +852,11 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
         autotune_rec = wan_autotune.recommend(width, height, frames, args.steps, args.quality_pref,
                                               budget_gb=budget, ram_avail_gb=_ram_avail_gb(),
                                               cc=tuple(gpu["gpu_cc"]) if gpu.get("gpu_cc") else None, caps=caps,
-                                              history=history, cuda=cuda)
+                                              history=history, cuda=cuda, phys_budget_gb=phys0)
         wan_autotune.apply_to_args(args, autotune_rec, explicit, log)
+        if autotune_rec.get("resident_target"):
+            log(f"Residency (V17.1): target {autotune_rec['resident_target']} resident block(s) from the MEASURED "
+                "denoise peak; promoted after step 1 by the adaptive rebalancer (VAE parked by then)")
     elif args.history == "on" and optimized:
         try:
             import wan_autotune
@@ -680,6 +868,10 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
     # V13: matmul precision (counts real FP8 GEMMs and every BF16 fallback with its reason)
     fp8_mode = set_fp8_matmul(args.fp8_matmul, device=device if cuda else None, audit=args.fp8_audit)
     resolved["fp8_matmul"] = fp8_mode == "fp8"
+    if fp8_mode == "fp8" and args.fp8_amax == "fast":
+        import wan_fp8
+
+        resolved["fp8_fast_amax"] = wan_fp8.install_fast_amax(log)
     if args.fp8_matmul and fp8_mode != "fp8":
         fallbacks.append({"what": "fp8_matmul", "from": "fp8", "to": "bf16", "why": fp8_mode})
 
@@ -761,7 +953,6 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
 
             est = wan_autotune.estimate_time(width, height, frames, args.steps, history)
             if est.get("seconds"):
-                tel.progress(eta_s=est["seconds"], eta_err_s=est["err_s"], eta_basis=est["basis"], progress_pct=0.0)
                 log(f"Time estimate: {est['seconds'] / 60:.1f} +/- {est['err_s'] / 60:.1f} min ({est['basis']})")
         except Exception as error:
             log(f"Time estimate unavailable ({error})")
@@ -787,8 +978,20 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
         scheduler = make_base_scheduler(support, args.shift)
         steps, boundary = args.steps, args.boundary
     eta = _Eta(t_start, steps)
+    try:
+        import wan_autotune
 
-    stage("load_high", high_path.name)
+        pri = wan_autotune.stage_priors(width, height, frames, steps, history if args.history == "on" else [])
+        tel.set_priors(pri["priors"], steps, boundary_step if boundary_step else max(steps // 2, 1),
+                       basis=pri["basis"], spread=pri["spread"])
+    except Exception as error:
+        log(f"Stage-time priors unavailable ({type(error).__name__}: {error}); ETA from live measurements only")
+
+    tel.progress(stage="vae_load", detail="Wan 2.1 VAE")        # lifecycle: LOADING_VAE comes first
+    if hooks.get("stage"):
+        hooks["stage"]("load_high", high_path.name)
+    if cancelled():
+        raise Cancelled()
     # 3. VAE (encodes the conditioning video on the GPU, then is parked in RAM)
     with tel.stage("vae_load", gpu=False):
         vae = paths.get("vae") or AutoencoderKLWan.from_pretrained(str(support), subfolder="vae",
@@ -803,17 +1006,24 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
     def vae_budget():
         if not cuda or budget is None:
             return 4.0
-        return max(budget - torch.cuda.memory_allocated(device) / 2**30 - 0.5, 1.0)
+        # V17/V18: never plan VAE tiles beyond what is PHYSICALLY free (other processes' VRAM excluded):
+        # the 2026-12-20 01:03 run spilled ~1.5 GiB of VAE working set into shared memory over PCIe
+        phys = mm.physical_budget() if args.memory_aware_vae == "on" else None
+        b = wan_memory.vae_budget(budget, torch.cuda.memory_allocated(device) / 2**30, phys)
+        if phys is not None and phys < budget - 0.5:
+            log(f"VAE tile budget {b:.2f} GiB (physical VRAM limit {phys:.2f} GiB: other processes hold VRAM)")
+        return b
 
     vstate = {"parked": False}
     original_encode = vae.encode
 
-    def encode_adaptive(*a, **k):
+    def encode_adaptive(*a, plan=None, **k):
         def run():
             return original_encode(*a, **k)
 
-        res, rec = wan_vae.run_adaptive(vae, run, width, height, frames, "encode", args.vae_tiling, vae_budget(),
-                                        args.vae_dtype, vae_progress, log)
+        res, rec = wan_vae.run_adaptive(vae, run, width, height, frames, "encode", args.vae_tiling,
+                                        vae_budget() if plan is None else plan[1], args.vae_dtype, vae_progress, log,
+                                        first_plan=plan[0] if plan is not None else None)
         if args.vae_dtype != "fp32" and hasattr(res, "latent_dist") and not wan_vae.finite(res.latent_dist.mode()):
             log(f"VAE encode in {args.vae_dtype} produced NaN/Inf; recomputing in FP32")
             fallbacks.append({"what": "vae_encode", "from": args.vae_dtype, "to": "fp32", "why": "NaN/Inf"})
@@ -826,10 +1036,53 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
         records["vae"].append(rec)
         return res
 
+    # V19.1: persistent conditioning-latent cache (bit-identical hits only; see wan_condcache.py)
+    import wan_condcache
+
+    ccache = wan_condcache.CondCache(enabled=args.cond_cache == "on" and optimized, max_entries=args.cond_cache_size,
+                                     log=log)
+    records["cond_cache"] = ccache.stats
+    vae_id = wan_condcache.vae_identity(support) if ccache.enabled else ""
+
+    def encode_cached(*a, **k):
+        x = a[0] if a else k.get("x")
+        if not ccache.enabled or x is None or not torch.is_tensor(x) or k.get("return_dict") is False:
+            return encode_adaptive(*a, **k)
+        t_hash = time.perf_counter()
+        try:
+            b = vae_budget()
+            plan = wan_vae.tile_plan(width, height, args.vae_tiling, b, args.vae_dtype, kind="encode")
+            key = wan_condcache.make_key(wan_condcache.tensor_digest(x), vae_id, args.vae_dtype, plan.as_dict())
+        except Exception as error:
+            log(f"Conditioning cache unavailable ({type(error).__name__}: {error})")
+            return encode_adaptive(*a, **k)
+        ccache.stats["hash_s"] += time.perf_counter() - t_hash
+        hit = ccache.get(key)
+        if hit is not None:
+            from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
+            from diffusers.models.modeling_outputs import AutoencoderKLOutput
+
+            params = hit[0].to(device=x.device)
+            log(f"Conditioning latents: cache HIT ({key[:12]}; VAE encode skipped, ~{hit[1].get('encode_s', '?')} s "
+                f"saved, hash {time.perf_counter() - t_hash:.2f} s)")
+            tel.progress(cache={"text": tel.state.get("cache", {}).get("text"), "cond": "hit"})
+            return AutoencoderKLOutput(latent_dist=DiagonalGaussianDistribution(params))
+        t_enc = time.perf_counter()
+        res = encode_adaptive(*a, plan=(plan, b), **k)
+        rec = records["vae"][-1] if records["vae"] else {}
+        clean = len(rec.get("attempts") or []) == 1 and not rec.get("fp32_retry")
+        if clean and hasattr(res, "latent_dist"):
+            ccache.put(key, res.latent_dist.parameters, {"encode_s": round(time.perf_counter() - t_enc, 2),
+                                                         "plan": plan.as_dict(), "width": width, "height": height,
+                                                         "frames": frames, "vae_dtype": args.vae_dtype})
+        log(f"Conditioning latents: cache MISS ({key[:12]}){'; stored' if clean else '; not stored (fallback used)'}")
+        tel.progress(cache={"text": tel.state.get("cache", {}).get("text"), "cond": "miss"})
+        return res
+
     if optimized and args.vae_release == "early":
         def encode_then_park(*a, **k):
             with tel.stage("vae_encode") as st:
-                result = encode_adaptive(*a, **k)
+                result = encode_cached(*a, **k)
                 if result is not None and hasattr(result, "latent_dist"):
                     dist = result.latent_dist
                     dist.mode()                  # materialise on the GPU before the VAE leaves
@@ -845,7 +1098,7 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
     else:
         def encode_timed(*a, **k):
             with tel.stage("vae_encode") as st:
-                result = encode_adaptive(*a, **k) if optimized else original_encode(*a, **k)
+                result = encode_cached(*a, **k) if optimized else original_encode(*a, **k)
             eta.encode_s = round(st.t1 - st.t0, 2) if st.t1 else None
             return result
 
@@ -855,9 +1108,13 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
                   blocks_cfg=blocks_cfg, weight_stream=weight_stream, stream_slots=slots, resident_blocks=resident,
                   telemetry=tel, step_cache=args.step_cache, cancelled=cancelled, fallbacks=fallbacks)
     t_load = time.perf_counter()
+    tel.progress(stage="load_high", detail=high_path.name)
+    mm.preflight("LOADING_HIGH_EXPERT", need_ram_gb=wan_memory.EXPERT_RAM_GB)
     with tel.stage("load_high", gpu=False):
         high = load_expert(high_path, support, "transformer", lora_high, args.lora_strength, **common)
     eta.load_s = time.perf_counter() - t_load
+    if cuda:
+        mm.baseline_shared()          # pinned staging + CUDA host allocations: not spill
     if weight_stream == "custom" and getattr(high, "_nova_streamer", None) is None:
         weight_stream = resolved["weight_stream"] = "diffusers"
     pipe = WanImageToVideoPipeline(tokenizer=None, text_encoder=None, vae=vae, scheduler=scheduler,
@@ -877,12 +1134,19 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
             return None
         import wan_residency
 
-        return wan_residency.Rebalancer(st, budget, log=log)
+        return wan_residency.Rebalancer(st, budget, log=log, memory=mm, mode=args.residency_model, max_resident=1 if args.residency_model == "v2" else None)
 
     reb = {"r": make_rebalancer(high)}
     del high
     state = {"switched": False, "t0": time.perf_counter(), "first_step": None, "open": False, "gc_low": False,
              "pre_peak": None}
+    if cuda:
+        mm.preflight("VAE_ENCODING", trim=True)
+    if args.live != "off" and _LIVE["console"] is not None:
+        try:
+            pipe.set_progress_bar_config(disable=True)      # tqdm would tear the in-place dashboard
+        except Exception:
+            pass
     stage("denoise", "high-noise expert")
 
     def step_pre(module, args_, kwargs=None):
@@ -933,23 +1197,36 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
         nxt = i + 1
         boundary_next = (not state["switched"] and nxt < len(p.scheduler.timesteps)
                          and float(p.scheduler.timesteps[nxt]) < boundary * 1000)
+        if args.expert_prefetch == "on" and not state["switched"] and not boundary_next and "pf" not in state:
+            import wan_prefetch          # V19.1 EXPERIMENTAL: only with RAM headroom; stops itself under pressure
+
+            state["pf"] = wan_prefetch.Prefetcher([low_path], log=log)
+            state["pf"].start()
         if reb["r"] is not None and nxt < len(p.scheduler.timesteps) and not boundary_next:
             try:
                 reb["r"].after_step()
             except Exception as error:          # never fail a job because of an optimisation
                 log(f"Residency rebalance skipped ({type(error).__name__}: {error})")
                 reb["r"].enabled = False
-        e = eta.after_step([s["host_s"] for s in tel.step_times], nxt, state["switched"], boundary_step)
-        tel.progress(**e)
-        log(f"ETA {e['eta_s'] / 60:.1f} +/- {e['eta_err_s'] / 60:.1f} min ({e['progress_pct']} % done)")
+        e = tel.eta_snapshot()
+        if e.get("remaining_s") is not None:
+            log(f"ETA {e['remaining_s'] / 60:.1f} +/- {(e.get('err_s') or 0) / 60:.1f} min "
+                f"({e.get('progress_pct')} % done; {e.get('confidence')}; {e.get('basis')})")
+        else:
+            log(f"ETA: estimating ({e.get('basis')})")
         if boundary_next:
             log("Boundary reached: freeing high-noise expert")
+            if state.get("pf") is not None:
+                records["expert_prefetch"] = state["pf"].stop()
+                log(f"Expert prefetch: {records['expert_prefetch']}")
             stage("load_low", low_path.name)
             with tel.stage("swap_experts", gpu=False):
                 old = p.transformer
                 p.transformer = None
+                inherit = 0
                 if reb["r"] is not None:
                     records["residency"].append({"expert": "high", "steps": list(reb["r"].history)})
+                    inherit = getattr(reb["r"].s, "resident", 0) or 0
                 reb["r"] = None
                 ram0 = _ram_avail_gb()
                 rel = release_expert(old, args.expert_release) if args.expert_release != "legacy" else None
@@ -963,9 +1240,14 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
                     records["expert_release"].append({"when": "boundary", **rel})
                     log(f"High expert released ({args.expert_release}): RAM available +{rel['ram_avail_gain_gb']} GB"
                         + (f", {rel.get('released_gib')} GiB of tensors dropped" if "released_gib" in rel else ""))
-                p.transformer_2 = load_expert(low_path, support, "transformer_2", lora_low, args.lora_strength,
-                                              **common)
+                mm.preflight("LOADING_LOW_EXPERT", need_ram_gb=wan_memory.EXPERT_RAM_GB)
+                with tel.stage("load_low", gpu=False):
+                    p.transformer_2 = load_expert(low_path, support, "transformer_2", lora_low, args.lora_strength,
+                                                  **common)
                 reb["r"] = make_rebalancer(p.transformer_2)
+                st2 = getattr(p.transformer_2, "_nova_streamer", None)
+                if inherit:
+                    log("Residency: low expert starts with zero resident blocks; its own measured peak is required")
             watch(p.transformer_2)
             state["switched"] = True
             stage("denoise", "low-noise expert")
@@ -985,7 +1267,12 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
         h.remove()
     if not state["switched"] and boundary > 0:
         log("Warning: the low-noise expert was never used (boundary not reached)")
-    log("Denoising done, freeing experts")
+    if cuda:
+        records["peak_denoise_alloc_gb"] = round(torch.cuda.max_memory_allocated(device) / 2**30, 2)
+        records["peak_denoise_reserved_gb"] = round(torch.cuda.max_memory_reserved(device) / 2**30, 2)
+    log("Denoising done, freeing experts" + (f" (MEASURED denoise peak {records['peak_denoise_alloc_gb']} GiB "
+                                              f"allocated, {records['peak_denoise_reserved_gb']} reserved)"
+                                              if cuda else ""))
     streamer_stats = {}
     with tel.stage("free_experts", gpu=False):
         old_high, old_low = pipe.transformer, pipe.transformer_2
@@ -1003,6 +1290,10 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
                     release_expert(m, "eager")
         free(old_high, old_low)
         del old_high, old_low
+        # Loop variables and the rebalancer can keep the streamer alive.
+        st = None
+        m = None
+        reb["r"] = None
         free()
     if args.save_latents:
         torch.save(latents.detach().float().cpu(), args.save_latents)
@@ -1010,6 +1301,8 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
 
     # 4. decode
     stage("decode", "Wan 2.1 VAE, tiled")
+    if cuda:
+        mm.preflight("VAE_DECODING", trim=True)
     vae.encode = original_encode
     with tel.stage("vae_decode"):
         vae.to(device)
@@ -1036,14 +1329,22 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
                 records["vae"].append(rec)
             else:
                 video = run_decode()
-            video = pipe.video_processor.postprocess_video(video.float(), output_type="np")[0]
+            conv = None
+            if args.frame_convert == "gpu":
+                try:
+                    conv = frames_to_uint8(pipe.video_processor, video)
+                except Exception as error:      # never fail a job over the faster conversion
+                    log(f"GPU frame conversion failed ({type(error).__name__}: {error}); using the standard path")
+                    conv = None
+            video = conv if conv is not None else \
+                pipe.video_processor.postprocess_video(video.float(), output_type="np")[0]
         vae.to("cpu")
         free()
     vae_progress.close()
     stage("encode_mp4", args.video_encoder)
-    tel.progress(eta_s=1.0, eta_err_s=1.0, progress_pct=99.0)
     with tel.stage("mp4_encode", gpu=False):
         used = save_video(video, out, args.fps, args.video_encoder)
+    del video
     peak_alloc = peak_res = None
     if cuda:
         pre = state.get("pre_peak") or (0, 0)
@@ -1070,6 +1371,16 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
                 streamer=streamer_stats or None, residency=records["residency"] or None,
                 expert_release=records["expert_release"] or None, vae_runs=records["vae"] or None,
                 stage_seconds={k: v.get("host_s") for k, v in tel.stage_times.items()},
+                lifecycle_seconds={r["state"]: round(r["t1"] - r["t0"], 2) for r in tel.stage_log
+                                   if r.get("t1") is not None and r["state"] not in ("FINISHED", "FAILED", "CANCELLED")},
+                peak_denoise_alloc_gb=records.get("peak_denoise_alloc_gb"),
+                peak_denoise_reserved_gb=records.get("peak_denoise_reserved_gb"),
+                ram_avail_start_gb=records.get("ram_avail_start_gb"), memory=mm.summary(),
+                memory_worst=mm.summary().get("worst_level"),
+                cond_cache=records.get("cond_cache"), physical_cap_gb=records.get("physical_cap_gb"),
+                embed_cache_hit=(tel.state.get("cache") or {}).get("text") == "hit",
+                expert_prefetch=records.get("expert_prefetch"),
+                stream_totals=_stream_totals(streamer_stats, tel),
                 perf_report=str(out.with_suffix("")) + ".perf.md", **gpu)
     if blocks_cfg is not None:
         meta["chunked_blocks"] = dict(blocks_cfg.stats)
@@ -1077,8 +1388,17 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
         log("FP8: " + wan_fp8.summary_line())
     if fallbacks:
         log(f"Fallbacks used: {fallbacks}")
-    out.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-    log(f"Saved {out}")
+    with tel.stage("saving", gpu=False):
+        check = verify_mp4(out)
+        meta["mp4_check"] = check
+        out.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2, default=str),
+                                            encoding="utf-8")
+        if not check["ok"]:
+            raise RuntimeError(f"MP4 verification failed for {out.name}: {check['why']}")
+    tel.final_result = {"out": str(out), "mp4_bytes": check.get("bytes"),
+                        "peak_denoise_alloc_gb": records.get("peak_denoise_alloc_gb"),
+                        "memory_worst": meta.get("memory_worst")}
+    log(f"Saved {out} ({check.get('bytes', 0) / 2**20:.1f} MiB, verified)")
     return out
 
 
@@ -1101,10 +1421,13 @@ def _encode_text(args, support, device, cfg, paths, tel):
         hit = cache.get(key)
         if hit is not None:
             log(f"Prompt embedding cache hit ({key[:12]}); umT5 not loaded")
+            tel.set_lifecycle("ENCODING_PROMPT", "prompt embedding cache hit")
+            tel.progress(cache={"text": "hit", "cond": (tel.state.get("cache") or {}).get("cond")})
             tel.write({"type": "embed_cache", "hit": True})
             outs.append(hit)
             continue
         tel.write({"type": "embed_cache", "hit": False})
+        tel.progress(cache={"text": "miss", "cond": (tel.state.get("cache") or {}).get("cond")})
         emb = wan_text.encode_streamed(support, text, device, mode="custom" if args.t5 == "stream" else "diffusers",
                                        tokenizer=paths.get("tokenizer"), telemetry=tel, log=log)
         cache.put(key, emb)
@@ -1229,6 +1552,30 @@ def parse(argv=None):
     v.add_argument("--vae-dtype", choices=("fp32", "bf16", "fp16"), default="fp32",
                    help="fp32 = reference; bf16/fp16 are APPROXIMATE (NaN/Inf -> automatic FP32 recompute)")
     v.add_argument("--vae-channels-last", action="store_true", help="EXPERIMENTAL channels_last_3d VAE weights")
+    w = p.add_argument_group("Nova video engine (Round V16-V18)")
+    w.add_argument("--live", choices=("auto", "off"), default="auto",
+                   help="V16 live dashboard in this console for direct runs (auto: only in an interactive console)")
+    w.add_argument("--memory-guard", choices=("warn", "abort"), default="warn",
+                   help="V17: on critical RAM/VRAM pressure before a stage, warn (default) or stop with advice")
+    w.add_argument("--memory-aware-vae", choices=("on", "off"), default="on",
+                   help="V17/V18: bound VAE tile plans by the PHYSICALLY free VRAM (other processes excluded)")
+    w.add_argument("--residency-model", choices=("v2", "v1"), default="v2",
+                   help="V17.1 adaptive residency from the measured denoise peak allocated (v2) or V12 (v1)")
+    w.add_argument("--frame-convert", choices=("gpu", "legacy"), default="gpu",
+                   help="V18: float->uint8 frame conversion on the GPU (bit-identical) or the stock CPU path")
+    x = p.add_argument_group("Nova video engine (Round V19.1)")
+    x.add_argument("--physical-cap", choices=("on", "off"), default="off",
+                   help="V19.1: lower the hard VRAM cap to the PHYSICALLY free VRAM (other processes excluded) so the "
+                        "allocator reuses its cache instead of spilling into shared GPU memory")
+    x.add_argument("--fp8-amax", choices=("fast", "stock"), default="stock",
+                   help="V19.1 with --fp8-matmul: single-pass aminmax activation scale (bit-identical, no "
+                        "activation-sized abs() copy) or the stock comfy_kitchen expression")
+    x.add_argument("--cond-cache", choices=("on", "off"), default="off",
+                   help="V19.1: persistent cache of the VAE conditioning latents (bit-identical hits only)")
+    x.add_argument("--cond-cache-size", type=int, default=32, help="conditioning cache: max entries (LRU)")
+    x.add_argument("--expert-prefetch", choices=("off", "on"), default="off",
+                   help="V19.1 EXPERIMENTAL: warm the file cache with the low expert during the high steps, only "
+                        "when free RAM >= file size + 6 GB; stops under RAM pressure")
     v.add_argument("--history", choices=("on", "off"), default="on",
                    help="append measured results to outputs\\wan\\perf-history.jsonl (used by --speed-profile auto)")
     argv_list = list(sys.argv[1:] if argv is None else argv)
@@ -1264,7 +1611,11 @@ def main(argv=None) -> None:
         return
     if not args.image:
         raise SystemExit("--image is required (or use wan_chain.py to make the first frame with Qwen Image)")
-    out = generate(args)
+    try:
+        out = generate(args)
+    except (KeyboardInterrupt, Cancelled):
+        log("Cancelled: the job stopped cleanly (heartbeat marked CANCELLED, logs kept)")
+        raise SystemExit(130)
     if os.name == "nt" and not os.environ.get("WAN_NO_OPEN"):
         os.startfile(out)
 

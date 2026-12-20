@@ -95,6 +95,8 @@ More detail: [docs/install.md](docs/install.md).
 | `Wan-Chain.cmd`, `Wan-Animate.cmd` | text → video, or animate an existing image |
 | `multimodal\Install-Nova-Hermes.cmd` | adds the Nova image/video plugins to Hermes and points its chat model at Nova |
 | `Nova-Multimodal-Diagnostics.cmd -Tests`, `Nova-Video-Safe-Test.cmd` | model-free tests |
+| `Nova-Video-Quick-Test.cmd`, `Nova-Video-Bench-V19-1.cmd`, `Nova-Video-Compare-V19-1.cmd` | video engine V19.1: quick 720x320x17 run, 720x320x49 benchmark, V18.1-vs-V19.1 comparison (load the model; ask before starting) |
+| `Nova-Video-Progress-Demo.cmd` | the live video dashboard on simulated runs (no model) |
 
 Modes: `off` = plain decoding, `dflash` = DFlash 2 speculative decoding, `auto` = prompt lookup +
 DFlash 2, chosen per step by a cost model.

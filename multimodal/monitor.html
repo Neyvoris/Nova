@@ -93,6 +93,7 @@ form.new textarea { grid-column: 1 / -1; min-height: 54px; resize: vertical; }
   </header>
   <div class="offline" id="offline">The controller is not responding. Start it with <b>Start-Nova-Multimodal.cmd</b>.</div>
 
+  <section id="video-live"></section>
   <div class="grid top">
     <section class="card" id="current"><h2>Current job</h2><div class="muted">Idle</div></section>
     <section class="card"><h2>Models</h2><div id="models"></div></section>
@@ -299,5 +300,7 @@ $("newJob").addEventListener("submit", async ev => {
 refresh();
 setInterval(refresh, 1500);
 </script>
+<script src="/wan_live_card.js"></script>
+<script>NovaVideoLive.mount(document.getElementById("video-live"), "/v1/video/live", 1000);</script>
 </body>
 </html>

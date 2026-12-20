@@ -37,6 +37,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import prompts  # noqa: E402
+WAN_TOOLS = Path(__file__).resolve().parents[1] / "tools"
+sys.path.insert(0, str(WAN_TOOLS))
+import wan_live  # noqa: E402
 from common import (DATA, NO_WINDOW, Log, atomic_write_json, decode_event, gpu, guess_aspect,  # noqa: E402
                     image_size, kill_tree, load_config, process_alive, ram, video_size)
 from media import MediaStore  # noqa: E402
@@ -295,13 +298,14 @@ class Controller:
             "outputs": [], "media": [], "events": [],
         }
 
-    SPEED_PROFILES = ("quality", "balanced", "turbo-fp8", "auto")
+    SPEED_PROFILES = ("quality", "balanced", "turbo-fp8", "auto", "v19.1", "v19.1-exact")   # V19.1 added
 
     def _speed_profile(self, value):
         """Round V11: None -> config default at plan time; aliases as in tools\\wan_profiles.py."""
         if value in (None, ""):
             return None
-        v = {"turbo": "turbo-fp8", "fp8": "turbo-fp8", "exact": "quality", "default": "quality"}.get(
+        v = {"turbo": "turbo-fp8", "fp8": "turbo-fp8", "exact": "quality", "default": "quality",
+             "v19": "v19.1", "v19-1": "v19.1", "v19_1": "v19.1"}.get(
             str(value).lower(), str(value).lower())
         if v not in self.SPEED_PROFILES:
             raise ValueError(f"speed_profile must be one of {self.SPEED_PROFILES}")
@@ -872,6 +876,11 @@ def make_handler(ctl: Controller):
             parts = [p for p in path.split("/") if p]
             if path in ("/", "/index.html", "/monitor"):
                 return self._send(200, raw=page.read_bytes(), ctype="text/html; charset=utf-8")
+            if path == "/v1/video/live":
+                return self._send(200, wan_live.read_status())
+            if path == "/wan_live_card.js":
+                return self._send(200, raw=(WAN_TOOLS / "wan_live_card.js").read_bytes(),
+                                  ctype="application/javascript; charset=utf-8")
             if path == "/v1/models":
                 if ctl.text.is_up():
                     return self._proxy("GET")

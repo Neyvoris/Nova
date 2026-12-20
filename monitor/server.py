@@ -23,6 +23,10 @@ from http.client import HTTPConnection, HTTPException
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRATCH = os.environ.get("NOVA_SCRATCH", os.path.join(HERE, "scratch"))
+WAN_TOOLS = os.path.join(os.path.dirname(HERE), "tools")
+sys.path.insert(0, WAN_TOOLS)
+import wan_live
+
 PORT = int(os.environ.get("NOVA_MONITOR_PORT", "8765"))
 CHAT_PORT = int(os.environ.get("NOVA_CHAT_PORT", "18790"))
 MODEL_DRIVE = os.environ.get("NOVA_MODEL_DRIVE", "")  # friendly name of the NVMe holding the model (optional)
@@ -520,6 +524,19 @@ class Handler(SimpleHTTPRequestHandler):
             return
 
     def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/api/video":
+            return self.send_json(wan_live.read_status())
+        if path == "/wan_live_card.js":
+            with open(os.path.join(WAN_TOOLS, "wan_live_card.js"), "rb") as f:
+                body = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path.startswith("/api/stream"):
             return self.stream()
         if self.path.startswith("/api/history"):

@@ -87,3 +87,17 @@ optimized 261.9 с → свой стример 247.6 (латенты побит�
 (расхождение сэмплера, не обязательно потеря качества). Найдено: верхний эксперт не освобождался при смене
 (RAM 31.6 из 31.8 GB на нижних шагах) — исправлено `--expert-release`. Новые функции V11–V15 на GPU ещё
 не измерялись. Подробно: VIDEO-ENGINE-V11-V15.md. Команда на завтра: `Nova-Video-Bench-V15.cmd`.
+
+## 7. Changelog V16–V19.1 (2026-12-20)
+
+- **V16–V18** (see VIDEO-ENGINE-V16-V18.md): live dashboard in the console, monitor and controller cards;
+  memory manager (physical VRAM, RAM pressure, guard); memory-aware VAE tiles; GPU frame conversion;
+  V17.1 measured residency. **V18.1**: residency promotion caused a CUDA OOM (run 20261220-014702) → 0 resident
+  blocks / 2 slots by default, adaptive residency only on explicit request, max one block per step.
+- **V19.1** (see VIDEO-ENGINE-V19-1.md): profiles `v19.1` (FP8, approximate) and `v19.1-exact`; VAE tile mode
+  `measured` (reserved-memory model in physically free VRAM; 720x320 → 2 tiles 320x424); `--physical-cap`;
+  single-pass FP8 activation scale (bit-identical); persistent conditioning-latent cache; GPU cleanup after
+  every job; EXPERIMENTAL guarded expert prefetch; autotune rejects OOM / spill / regression records and uses
+  measured VAE tile timings; dashboard Active/Weights lines; bench cases 7/8, presets `v18-1-compat`, `v19-1`,
+  `v19-1-exact`, `v19-1-nocache`; launchers Bench/Compare/Quick-Test V19.1; REPORT.md stage breakdown.
+  Not run on the GPU yet; expected 720x320x49 ≈ 100–120 s cold (ESTIMATE).

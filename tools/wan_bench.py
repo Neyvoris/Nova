@@ -31,6 +31,14 @@ optimized-auto); REPORT.md uses "baseline" as reference, else "optimized", else 
 FP8 GEMM counts and fallbacks. Engine labels include extra flags, so runs that differ only by
 --attention/--fp8-matmul are no longer mixed up.
 
+Round V16-V18 (2026-12-20): live dashboard in THIS console while each run works (stage list, diffusion step,
+block, VAE tile, GPU/VRAM/shared/RAM, elapsed, remaining, finish time, suite ETA); the full command line and the
+engine log go to <run>.log only; after each run a short summary, at the end ALL BENCHMARKS COMPLETED with total
+time, fastest configuration, baseline (marked "historical" when it comes from --reference-dir), speedup, peaks,
+SSIM/PSNR and the output folder. Ctrl+C stops the current run cleanly (it is marked CANCELLED). Presets
+optimized-v18 (= optimized-auto flags with the V16-V18 engine defaults) and optimized-v18-control (same, with
+the V17/V18 changes switched off) for an A/B in one session. NOVA_LIVE=off|plain disables/simplifies the view.
+
 Every case runs in its own process (cold start: experts read from disk, CUDA context new). With
 --repeat 2 the second run of a case is the "warm start" (checkpoint files in the Windows file cache).
 Identical for all runs: input image, prompt, negative prompt, seed, checkpoints, LightX2V settings,
@@ -63,6 +71,8 @@ CASES = {  # all sizes multiples of 16, frames 4k+1 (Wan requirements)
     4: (832, 480, 81),
     5: (1280, 720, 49),
     6: (1280, 720, 81),
+    7: (720, 320, 49),      # V19.1 primary target
+    8: (720, 320, 17),      # V19.1 quick test
 }
 ENGINES = {
     "baseline": ["--engine", "baseline"],
@@ -84,9 +94,26 @@ ENGINES = {
     "optimized-custom-resident": ["--engine", "optimized", "--weight-stream", "custom", "--attention", "cudnn",
                                   "--resident-blocks", "auto", "--residency", "adaptive", "--expert-release", "eager"],
     "optimized-auto": ["--speed-profile", "auto", "--quality-pref", "fast", "--fp8-audit"],     # approximate
+    # ---- Round V16-V18 presets (same knobs as optimized-auto; the engine defaults carry the V16-V18 changes)
+    "optimized-v18": ["--speed-profile", "auto", "--quality-pref", "fast", "--fp8-audit"],      # approximate
+    "optimized-v18-control": ["--speed-profile", "auto", "--quality-pref", "fast", "--fp8-audit",
+                              "--residency-model", "v1", "--memory-aware-vae", "off", "--frame-convert", "legacy"],
+    # ---- Round V19.1 presets. v18-1-compat pins the V18.1 behaviour explicitly (explicit flags beat the V19.1
+    # autotune change from "auto" to "measured" VAE tiles), so the comparison isolates the V19.1 changes.
+    "v18-1-compat": ["--speed-profile", "auto", "--quality-pref", "fast", "--fp8-audit", "--vae-tiling", "auto",
+                     "--physical-cap", "off", "--fp8-amax", "stock", "--cond-cache", "off", "--residency", "off",
+                     "--resident-blocks", "0", "--stream-slots", "2"],
+    "v19-1": ["--speed-profile", "v19.1", "--fp8-audit"],                                       # approximate
+    "v19-1-exact": ["--speed-profile", "v19.1-exact"],
+    "v19-1-nocache": ["--speed-profile", "v19.1", "--cond-cache", "off"],                       # approximate
 }
+PROFILE_LABELS = {"optimized-auto": "Auto Fast (V15)", "optimized-v18": "Auto Fast (V18)",
+                  "optimized-v18-control": "Auto Fast (V18 engine, V17/V18 changes off)",
+                  "v18-1-compat": "V18.1-compatible (Auto Fast, auto VAE tiles)", "v19-1": "V19.1 (FP8, approximate)",
+                  "v19-1-exact": "V19.1 exact (BF16)", "v19-1-nocache": "V19.1, conditioning cache off"}
 APPROXIMATE_ENGINES = {"optimized-sage", "optimized-fp8mm", "optimized-fbcache", "turbo-fp8", "optimized-custom-cudnn-fp8",
-                       "optimized-custom-sage-fp8", "optimized-auto"}
+                       "optimized-custom-sage-fp8", "optimized-auto", "optimized-v18", "optimized-v18-control",
+                       "v18-1-compat", "v19-1", "v19-1-nocache"}
 REFERENCE_ORDER = ("baseline", "optimized", "quality")
 DEFAULT_PROMPT = ("A small chrome robot on a desk slowly turns its head, its cyan eyes blink, soft studio light, "
                   "gentle camera push-in")
@@ -211,7 +238,83 @@ def temporal_stats(path) -> dict:
 
 
 # ---------------------------------------------------------------- run
-def run_one(folder: Path, case: int, engine: str, rep: int, a, extra) -> dict:
+class Suite:
+    """V16: suite progress for the dashboard and Nova Monitor (outputs/wan/live/suite-<pid>.json)."""
+
+    def __init__(self, folder: Path, plan: list[tuple], history: list[dict] | None = None, demo: bool = False):
+        import wan_autotune
+        import wan_live
+
+        self.wl = wan_live
+        self.folder = folder
+        self.plan = plan                       # [(case, engine, rep)]
+        self.total = len(plan)
+        self.index = 0
+        self.label = ""
+        self.started = time.time()
+        self.done: list[dict] = []
+        self.demo = demo
+        self.pred = []
+        for case, engine, _ in plan:
+            w, h, f = CASES[case]
+            est = wan_autotune.estimate_time(w, h, f, 4, history or [])
+            self.pred.append(est.get("seconds"))
+        self.path = wan_live.live_dir() / f"suite-{os.getpid()}.json"
+        self.state = "running"
+
+    def eta(self, hb: dict | None) -> float | None:
+        cur = (hb or {}).get("eta_s")
+        if self.index == 0:
+            return None
+        rest = self.pred[self.index:]
+        if cur is None or any(x is None for x in rest):
+            return None
+        return float(cur) + sum(rest)
+
+    def as_dict(self, hb: dict | None = None) -> dict:
+        eta = self.eta(hb)
+        return {"schema": self.wl.SCHEMA, "type": "suite", "pid": os.getpid(), "pid_created": self.wl.process_created(),
+                "demo": self.demo, "folder": self.folder.name, "total": self.total, "index": self.index,
+                "label": self.label, "started_at": round(self.started, 1), "heartbeat_at": round(time.time(), 2),
+                "eta_s": eta and round(eta, 1), "finish_at": eta and round(time.time() + eta, 1), "state": self.state,
+                "done": self.done[-12:]}
+
+    def write(self, hb: dict | None = None) -> None:
+        try:
+            self.wl.write_json(self.path, self.as_dict(hb))
+        except Exception:
+            pass
+
+    def close(self, state: str) -> None:
+        self.state = state
+        try:
+            self.wl.write_json(self.path.with_name("last-suite.json"), self.as_dict())
+            self.path.unlink()
+        except OSError:
+            pass
+
+
+def _tail(path: Path, n: int = 8) -> list[str]:
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return [ln.split(" | RAM used")[0][:200] for ln in lines if ln.strip()][-n:]
+
+
+def _last_event(path: Path) -> str:
+    """Last engine log line, without the RAM/VRAM suffix and with long paths shortened (debug detail stays in
+    the .log)."""
+    for line in reversed(_tail(path, 3)):
+        if line.startswith("["):
+            msg = line.split(" | RAM used")[0]
+            parts = [Path(t).name if ("\\" in t or "/" in t) and len(t) > 30 else t for t in msg.split(" ")]
+            return " ".join(parts)[:120]
+    return ""
+
+
+def run_one(folder: Path, case: int, engine: str, rep: int, a, extra, suite: Suite | None = None,
+            console=None) -> dict:
     w, h, f = CASES[case]
     name = f"c{case}-{w}x{h}x{f}-{engine}-r{rep}"
     out = folder / f"{name}.mp4"
@@ -222,10 +325,42 @@ def run_one(folder: Path, case: int, engine: str, rep: int, a, extra) -> dict:
         "--out", str(out), "--save-latents", str(lat), "--profile", a.profile, *ENGINES[engine], *extra]
     env = dict(os.environ, WAN_NO_OPEN="1", HF_HUB_OFFLINE="1",
                UV_CACHE_DIR=os.environ.get("UV_CACHE_DIR", str(NOVA / ".omni-cache")))
-    print(f"\n=== {name} ===\n{' '.join(cmd)}", flush=True)
+    if suite is not None:
+        env.update(NOVA_BENCH_ID=folder.name, NOVA_BENCH_INDEX=str(suite.index), NOVA_BENCH_TOTAL=str(suite.total),
+                   NOVA_BENCH_LABEL=name, NOVA_BENCH_PROFILE=PROFILE_LABELS.get(engine, engine))
+    log_path = folder / f"{name}.log"
+    hb_path = Path(str(out.with_suffix("")) + ".heartbeat.json")
+    if console is None:
+        print(f"\n=== {name} ===  (command and engine log: {log_path.name})", flush=True)
     t0 = time.perf_counter()
-    with open(folder / f"{name}.log", "w", encoding="utf-8") as logf:
-        code = subprocess.call(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env)
+    launched = time.time()
+    cancelled = False
+    with open(log_path, "w", encoding="utf-8") as logf:
+        logf.write("# command: " + " ".join(cmd) + "\n")      # debug detail: full paths and negative prompt
+        logf.flush()
+        proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env)
+        if console is not None:
+            console.source = _bench_source(hb_path, log_path, suite, launched, engine, (w, h, f, a.fps))
+        try:
+            while proc.poll() is None:
+                if suite is not None:
+                    suite.write(_read_hb(hb_path, launched))
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            cancelled = True
+            if console is not None:
+                console.print_above("Ctrl+C: stopping the current run cleanly (up to 60 s)...")
+            else:
+                print("Ctrl+C: stopping the current run cleanly (up to 60 s)...", flush=True)
+            try:
+                proc.wait(timeout=60)          # the child got the same Ctrl+C: it marks itself CANCELLED
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        code = proc.returncode if proc.returncode is not None else -1
     wall = time.perf_counter() - t0
     rec = {"case": case, "engine": engine, "rep": rep, "width": w, "height": h, "frames": f, "exit": code,
            "wall_s": round(wall, 1), "out": str(out), "latents": str(lat)}
@@ -264,9 +399,102 @@ def run_one(folder: Path, case: int, engine: str, rep: int, a, extra) -> dict:
         except Exception as error:
             rec["temporal_error"] = str(error)
     rec["stable"] = code == 0 and out.is_file()
-    print(json.dumps({k: rec.get(k) for k in ("exit", "wall_s", "total_seconds", "step_seconds",
-                                               "peak_vram_alloc_gb")}), flush=True)
+    rec["cancelled"] = cancelled
+    rec["profile_label"] = PROFILE_LABELS.get(engine, engine)
+    if meta_p.is_file():
+        try:
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            rec.update({k: meta.get(k) for k in ("peak_denoise_alloc_gb", "memory_worst", "lifecycle_seconds",
+                                                 "ram_avail_start_gb", "mp4_check", "cond_cache", "stream_totals",
+                                                 "physical_cap_gb", "expert_prefetch", "embed_cache_hit")})
+        except ValueError:
+            pass
+    summary = run_summary(rec, name, log_path)
+    if console is not None:
+        console.print_above(summary)
+    else:
+        print("\n".join(summary), flush=True)
+    if suite is not None:
+        suite.done.append({"name": name, "ok": rec["stable"], "total_s": rec.get("total_seconds"),
+                           "wall_s": rec["wall_s"], "cancelled": cancelled})
     return rec
+
+
+def _read_hb(hb_path: Path, launched: float) -> dict | None:
+    import wan_live
+
+    hb = wan_live.read_json(hb_path)
+    if hb and float(hb.get("heartbeat_at") or hb.get("wall") or 0) < launched - 5:
+        return None                      # a heartbeat from an earlier run with the same name
+    return hb
+
+
+def _bench_source(hb_path: Path, log_path: Path, suite, launched: float, engine: str, dims):
+    w, h, f, fps = dims
+    cache = {"t": 0.0, "last": ""}
+
+    def source():
+        hb = _read_hb(hb_path, launched)
+        now = time.time()
+        if now - cache["t"] > 2.0:
+            cache["last"] = _last_event(log_path)
+            cache["t"] = now
+        extra = {"launched_at": launched, "profile": PROFILE_LABELS.get(engine, engine), "width": w, "height": h,
+                 "frames": f, "fps": fps, "steps": 4, "last_log": cache["last"]}
+        sd = suite.as_dict(hb) if suite is not None else None
+        return hb, sd, extra
+
+    return source
+
+
+def run_summary(rec: dict, name: str, log_path: Path) -> list[str]:
+    """Short per-run summary printed above the dashboard (MEASURED values from the run's files)."""
+    import wan_console as wc
+
+    color = not os.environ.get("NO_COLOR") and wc.detect_mode(sys.stdout) == "fancy"
+    st = rec.get("stages") or {}
+    pk = rec.get("peaks") or {}
+    if rec.get("cancelled"):
+        head = wc.colorize(f"[STOP] {name}: cancelled after {rec.get('wall_s')} s", "yellow", color)
+        return [head]
+    if not rec.get("stable"):
+        lines = [wc.colorize(f"[FAIL] {name}: exit {rec.get('exit')} after {rec.get('wall_s')} s; last log lines:",
+                             "red", color)]
+        return lines + ["   " + ln for ln in _tail(log_path, 8)]
+    head = wc.colorize(f"[DONE] {name}: {rec.get('total_seconds')} s", "green", color)
+    parts = [f"VAE enc {st.get('vae_encode')} s", f"dec {st.get('vae_decode')} s",
+             f"denoise {st.get('denoise_total')} s", f"peak VRAM {rec.get('peak_vram_alloc_gb')} GiB",
+             f"shared {pk.get('gpu_shared_gb')} GiB", f"RSS {pk.get('rss_gb')} GiB"]
+    if rec.get("memory_worst") and rec["memory_worst"] != "ok":
+        parts.append(wc.colorize(f"memory {rec['memory_worst']}", "yellow", color))
+    return [head, "       " + ", ".join(parts)]
+
+
+def stage_row(r: dict) -> str:
+    """One MEASURED stage-breakdown row of REPORT.md (V19.1)."""
+    st = r.get("stages") or {}
+    lc = r.get("lifecycle_seconds") or {}
+    c = r.get("counters") or {}
+    xf = r.get("stream_totals") or {}
+
+    def f(v, nd=1):
+        return "" if not isinstance(v, (int, float)) else str(round(v, nd))
+
+    load = st.get("load_high")
+    switch = (st.get("swap_experts") or 0) or None
+    cc = r.get("cond_cache") or {}
+    cache = ""
+    if cc or "embed_cache_hit" in r:
+        cache = (f"{'hit' if r.get('embed_cache_hit') else ('miss' if 'embed_cache_hit' in r else '?')}/"
+                 f"{'hit' if cc.get('hits') else ('miss' if cc.get('misses') else 'off')}")
+    w = f"{xf.get('h2d_gib', '')} / {xf.get('h2d_host_s', '')}" if xf else (
+        f"{round(c['h2d_bytes'] / 2**30, 1)} GiB" if c.get("h2d_bytes") else "")
+    return (f"| {r.get('label', r.get('engine'))} | {f(r.get('total_seconds'))} | {f(lc.get('INITIALIZING'))} | "
+            f"{f(st.get('text_encoder'), 2)} | {f(load)} | {f(st.get('vae_encode'))} | {f(r.get('high_expert_s'))} | "
+            f"{f(switch)} | {f(r.get('low_expert_s'))} | {r.get('step_seconds') or ''} | {f(st.get('vae_decode'))} | "
+            f"{f(st.get('mp4_encode'), 2)} | {w} | {f((c.get('gpu_compute_ms') or 0) / 1000 or None)} | "
+            f"{f((c.get('attn_ms') or 0) / 1000 or None)} | {f((c.get('gpu_wait_ms') or 0) / 1000 or None, 2)} | "
+            f"{cache} | {(r.get('peaks') or {}).get('gpu_shared_gb', '')} |")
 
 
 def _load_folder(folder: Path) -> list[dict]:
@@ -351,6 +579,7 @@ def compare(folders, reference: str = "", out_folder: Path | None = None) -> str
               "Frames/s | SSIM | Video PSNR dB | Latent cos | Latent PSNR dB | Temporal MAD change % | Peak alloc GiB | "
               "Peak RSS GiB |", "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     extras = []
+    compare.rows = []
     for key, rows in groups.items():
         ref = pick_reference(rows, reference)
         if ref is None:
@@ -382,8 +611,19 @@ def compare(folders, reference: str = "", out_folder: Path | None = None) -> str
                 f"{row.get('latent_psnr_db') is not None and round(row['latent_psnr_db'], 1)} | "
                 f"{row.get('temporal_mad_change_pct')} | {r.get('peak_vram_alloc_gb')} | "
                 f"{(r.get('peaks') or {}).get('rss_gb')} |")
+            compare.rows.append({"ref": ref["label"], "ref_folder": ref.get("folder"), "ref_total": ref.get("total_seconds"),
+                                 "label": r["label"], "folder": r.get("folder"), "total": r["total_seconds"],
+                                 "speedup": sp, "ssim": row.get("ssim"), "psnr": row.get("video_psnr_db")})
             if row.get("latent_error") or row.get("video_error"):
                 extras.append(f"- {r['label']}: {row.get('latent_error') or ''} {row.get('video_error') or ''}")
+    lines += ["", "## Stage breakdown (MEASURED seconds; blank = not recorded by that run)", "",
+              "Model load = high expert read+LoRA+hooks; Switch = release high + load low; Weights = host->device "
+              "transfer (GiB / host seconds); Attention and GPU wait need --profile detailed (CUDA events).", "",
+              "| Engine | Total | Init | Prompt | Model load | VAE enc | High | Switch | Low | Per step | VAE dec | "
+              "Save | Weights | GPU compute | Attention | GPU wait | Cache text/cond | Peak shared GiB |",
+              "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---|---:|---:|---:|---|---:|"]
+    for r in recs:
+        lines.append(stage_row(r))
     lines += ["", "## Engine internals (MEASURED counters)", "",
               "| Engine | Profile | FP8 GEMM | BF16 fallback (reasons) | FP8 kernel audit | Attention calls / fallbacks | "
               "Streamer H2D GiB, resident | Expert release | VAE plans | Fallbacks |",
@@ -409,6 +649,46 @@ def compare(folders, reference: str = "", out_folder: Path | None = None) -> str
     text = "\n".join(lines) + "\n"
     (out_folder / "REPORT.md").write_text(text, encoding="utf-8")
     return text
+
+
+compare.rows = []
+
+
+def final_box(folder: Path, recs: list[dict], suite_s: float, reference_dirs: list, cancelled: bool = False) -> list[str]:
+    """V16: ALL BENCHMARKS COMPLETED (or CANCELLED) with MEASURED numbers only."""
+    import wan_console as wc
+    import wan_live as wl
+
+    mode = wc.detect_mode(sys.stdout)
+    color = mode == "fancy" and not os.environ.get("NO_COLOR")
+    ok = [r for r in recs if r.get("stable") and r.get("total_seconds")]
+    lines = [("BENCHMARK CANCELLED" if cancelled else "ALL BENCHMARKS COMPLETED"),
+             f"Runs: {len(ok)} OK of {len(recs)}    Total time: {wl.fmt_hms(suite_s)}"]
+    if ok:
+        fast = min(ok, key=lambda r: r["total_seconds"])
+        lines.append(f"Fastest: {fast['engine']} r{fast.get('rep', 1)}  {fast['total_seconds']} s")
+        rows = [x for x in getattr(compare, "rows", []) if x["label"].split(" ")[0] == fast["engine"]
+                and Path(x.get("folder") or "") == folder]
+        if rows:
+            x = rows[0]
+            hist = x.get("ref_folder") and Path(x["ref_folder"]) != folder
+            lines.append(f"Baseline: {x['ref']} {x['ref_total']} s" + ("  (historical, not re-run)" if hist else ""))
+            if x.get("speedup"):
+                lines.append(f"Speedup: {x['speedup']:.3f}x  ({round(x['ref_total'] - x['total'], 1)} s saved)")
+            lines.append(f"SSIM {x.get('ssim')}   PSNR {x.get('psnr')} dB  (vs baseline)")
+        else:
+            lines.append("Baseline: none with identical inputs (no speedup/SSIM computed)")
+        pv = [r.get("peak_vram_alloc_gb") for r in ok if r.get("peak_vram_alloc_gb")]
+        pr = [(r.get("peaks") or {}).get("rss_gb") for r in ok if (r.get("peaks") or {}).get("rss_gb")]
+        ps = [(r.get("peaks") or {}).get("gpu_shared_gb") for r in ok if (r.get("peaks") or {}).get("gpu_shared_gb")]
+        lines.append(f"Peak VRAM {max(pv) if pv else '?'} GiB   Peak RAM (RSS) {max(pr) if pr else '?'} GiB   "
+                     f"Peak shared {max(ps) if ps else '?'} GiB")
+    lines.append(f"Output: {folder}")
+    lines.append("Report: REPORT.md in that folder")
+    style = "yellow" if cancelled else ("green" if ok and len(ok) == len(recs) else "yellow")
+    if mode == "fancy":
+        return wc.box(lines, unicode=wc.can_unicode(sys.stdout), color=color, style=style)
+    return ["=" * 60] + lines + ["=" * 60]
 
 
 def main():
@@ -465,18 +745,67 @@ def main():
     (folder / "prompt.txt").write_text(a.prompt, encoding="utf-8")
     (folder / "settings.json").write_text(json.dumps({**vars(a), "extra": extra, "cases": cases, "engines": engines},
                                                      indent=1, ensure_ascii=False), encoding="utf-8")
-    with open(folder / "results.jsonl", "a", encoding="utf-8") as res:
-        for c in cases:
-            for rep in range(1, a.repeat + 1):
-                for e in engines:
-                    rec = run_one(folder, c, e, rep, a, extra)
-                    res.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                    res.flush()
-                    if not rec["stable"] and a.stop_on_failure:
+    import wan_console
+
+    plan = [(c, e, rep) for c in cases for rep in range(1, a.repeat + 1) for e in engines]
+    try:
+        import wan_autotune
+
+        hist = wan_autotune.load()
+    except Exception:
+        hist = []
+    suite = Suite(folder, plan, hist)
+    console = None
+    if os.environ.get("NOVA_LIVE", "").lower() != "off":
+        console = wan_console.LiveConsole(lambda: (None, suite.as_dict(), {}), interval=0.5)
+        if console.mode == "off":
+            console = None
+        else:
+            console.start()
+    recs, cancelled = [], False
+    t_suite = time.time()
+    try:
+        with open(folder / "results.jsonl", "a", encoding="utf-8") as res:
+            for i, (c, e, rep) in enumerate(plan, 1):
+                suite.index, suite.label = i, f"c{c} {e} r{rep}"
+                suite.write()
+                try:
+                    rec = run_one(folder, c, e, rep, a, extra, suite, console)
+                except KeyboardInterrupt:
+                    cancelled = True
+                    rec = None
+                if rec is None:
+                    break
+                recs.append(rec)
+                res.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                res.flush()
+                if rec.get("cancelled"):
+                    cancelled = True
+                    break
+                if not rec["stable"] and a.stop_on_failure:
+                    if console is not None:
+                        console.print_above("Stopping: a run failed (see its .log)")
+                    else:
                         print("Stopping: a run failed (see its .log)")
-                        print(compare([folder, *a.reference_dir], a.reference, folder))
-                        return
-    print(compare([folder, *a.reference_dir], a.reference, folder))
+                    break
+    except KeyboardInterrupt:
+        cancelled = True
+    finally:
+        if console is not None:
+            console.stop(final_draw=False)
+            if console.mode == "fancy" and console.n_lines:
+                sys.stdout.write(f"\x1b[{console.n_lines}F\x1b[J")
+                sys.stdout.flush()
+        suite.close("cancelled" if cancelled else "finished")
+    suite_s = time.time() - t_suite
+    if recs:
+        try:
+            report = compare([folder, *a.reference_dir], a.reference, folder)
+            if not console:
+                print(report)
+        except Exception as error:
+            print(f"Comparison failed ({type(error).__name__}: {error}); results.jsonl is complete")
+    print("\n".join(final_box(folder, recs, suite_s, a.reference_dir, cancelled)), flush=True)
 
 
 if __name__ == "__main__":

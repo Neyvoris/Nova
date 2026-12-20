@@ -436,9 +436,16 @@ class BlockStreamer:
             h.remove()
         self.q.put(None)
         self.loader.join(timeout=10)
+        if self.loader.is_alive():
+            raise RuntimeError("Weight streaming thread did not stop; retained buffers for safety")
         self.torch.cuda.synchronize()
         for lay in self.layouts:
             lay.bind(None)
         self.arenas = []
         self.res_arenas = {}
         self.staging = []
+        # Layout entries own references to CPU weights. Release them only
+        # after the loader has stopped and GPU work is synchronized.
+        self.layouts.clear()
+        self.blocks = []
+        self.pending.clear()
