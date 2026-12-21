@@ -278,8 +278,8 @@ class Controller:
         seed = req.get("seed")
         seed = random.randint(0, 2 ** 31 - 1) if seed in (None, "", -1) else int(seed)
         frames = int(req.get("frames") or self.cfg["video"]["frames"])
-        if not 5 <= frames <= 121:
-            raise ValueError("frames must be between 5 and 121")
+        if not 5 <= frames <= 129:
+            raise ValueError("frames must be between 5 and 129")
         for key in ("width", "height"):
             if req.get(key) is not None and not 256 <= int(req[key]) <= 2048:
                 raise ValueError(f"{key} must be between 256 and 2048")
@@ -298,7 +298,9 @@ class Controller:
             "outputs": [], "media": [], "events": [],
         }
 
-    SPEED_PROFILES = ("quality", "balanced", "turbo-fp8", "auto", "v19.1", "v19.1-exact")   # V19.1 added
+    SPEED_PROFILES = ("quality", "balanced", "turbo-fp8", "auto", "v19.1", "v19.1-exact",
+                      "v19.2-native", "v19.2-highres", "v19.2-sparse", "v19.2-interpolation", "v19.2-turbo", "v19.2-auto", "v19.3-balanced", "v19.4-restore", "v19.4-control",
+                      "v19.5-quality", "v19.5-balanced", "v19.5-fast")
 
     def _speed_profile(self, value):
         """Round V11: None -> config default at plan time; aliases as in tools\\wan_profiles.py."""

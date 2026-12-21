@@ -121,6 +121,9 @@ class GpuProcessMemory:
     class _Item(ctypes.Structure):
         pass
 
+    # ctypes freezes the layout after assignment. Both PDH readers share it.
+    _Item._fields_ = [("szName", ctypes.c_wchar_p), ("FmtValue", _Value)]
+
     def __init__(self, pid: int | None = None):
         self.pid = pid or os.getpid()
         self.ok = False
@@ -128,7 +131,6 @@ class GpuProcessMemory:
             return
         try:
             self.pdh = ctypes.windll.pdh
-            GpuProcessMemory._Item._fields_ = [("szName", ctypes.c_wchar_p), ("FmtValue", GpuProcessMemory._Value)]
             self.query = ctypes.c_void_p()
             if self.pdh.PdhOpenQueryW(None, None, ctypes.byref(self.query)) != 0:
                 return
@@ -683,11 +685,14 @@ class Telemetry:
                 s["since_progress_s"] = round(now - self.last_progress, 1)
                 s["stalled"] = s["since_progress_s"] > self.stall_s
                 shared = s.get("gpu_shared_gb")
+                baseline = self.state.get("shared_baseline_gb")
+                if shared is not None and baseline is not None:
+                    self.state["shared_growth_gb"] = round(max(0,shared-baseline),3)
                 if (shared is not None and self.shared_limit_gb is not None and shared > self.shared_limit_gb
                         and self.oversubscribed is None):
                     self.oversubscribed = shared
                     msg = (f"process uses {shared:.2f} GB of Windows shared GPU memory (limit "
-                           f"{self.shared_limit_gb} GB): the driver is spilling VRAM to system RAM over PCIe")
+                           f"{self.shared_limit_gb} GB): check growth over staging baseline for possible spill")
                     self.flags.append(msg)
                     self.warn(msg)
                     self.log(f"WARNING {msg}")
@@ -717,6 +722,8 @@ class Telemetry:
         hb = dict(s)
         now = time.time()
         est = self.eta_snapshot(s)
+        if s.get("stage") == "interpolate":
+            est = dict(est, remaining_s=s.get("rife_eta_s"), basis="RIFE measured pairs", confidence="low")
         with self.lock:
             stack = list(self._stack)
             stages_done = {}

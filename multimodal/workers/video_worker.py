@@ -52,7 +52,7 @@ def run_job(job, api):
         argv += ["--no-lightx2v"]
     if job.get("steps"):
         argv += ["--steps", str(job["steps"])]
-    if job.get("fp8_matmul"):
+    if job.get("fp8_matmul") and job.get("speed_profile") not in ("v19.4-restore","v19.4-control","v19.5-quality","v19.5-balanced"):
         argv += ["--fp8-matmul"]
     if job.get("speed_profile"):                       # Round V11 (quality | balanced | turbo-fp8 | auto)
         argv += ["--speed-profile", str(job["speed_profile"])]

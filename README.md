@@ -96,6 +96,7 @@ More detail: [docs/install.md](docs/install.md).
 | `multimodal\Install-Nova-Hermes.cmd` | adds the Nova image/video plugins to Hermes and points its chat model at Nova |
 | `Nova-Multimodal-Diagnostics.cmd -Tests`, `Nova-Video-Safe-Test.cmd` | model-free tests |
 | `Nova-Video-Quick-Test.cmd`, `Nova-Video-Bench-V19-1.cmd`, `Nova-Video-Compare-V19-1.cmd` | video engine V19.1: quick 720x320x17 run, 720x320x49 benchmark, V18.1-vs-V19.1 comparison (load the model; ask before starting) |
+| `Nova-Video-V19.5-Quality.cmd`, `-Balanced.cmd`, `-Fast.cmd`, `-Compare.cmd` | video engine V19.5, 960x960 with 129 frames (Fast has reduced quality); drop a picture on the file; run `Nova-Video-RIFE-Setup.cmd` first ([notes](docs/notes/VIDEO-ENGINE-V19-5.md)) |
 | `Nova-Video-Progress-Demo.cmd` | the live video dashboard on simulated runs (no model) |
 
 Modes: `off` = plain decoding, `dflash` = DFlash 2 speculative decoding, `auto` = prompt lookup +

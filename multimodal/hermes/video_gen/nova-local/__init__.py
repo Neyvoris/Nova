@@ -21,6 +21,7 @@ _spec = importlib.util.spec_from_file_location("nova_mm_client_vid", Path(__file
 nova = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(nova)
 
+V192 = ("v19.5-quality","v19.5-balanced","v19.5-fast","v19.3-balanced","v19.4-restore","v19.4-control") + tuple("v19.2-" + s for s in ("native","highres","sparse","interpolation","turbo","auto"))
 ASPECTS = ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "21:9"]
 MODELS = [
     {"id": "wan2.2-i2v-a14b-uncensored-lightx2v", "display": "Wan 2.2 I2V A14B Uncensored + LightX2V 4-step (local)",
@@ -39,6 +40,10 @@ MODELS = [
      "display": "Wan 2.2 I2V A14B + LightX2V, Auto profile (controller picks exact knobs; experimental)",
      "speed": "depends on measured history", "strengths": "Adapts to free VRAM/RAM",
      "price": "local", "modalities": ["text", "image"]},
+    *[dict(MODELS_BASE, id=MODELS_BASE["id"]+"-"+s, display="Wan "+s+" (experimental)",
+           speed="unmeasured", strengths="RIFE required" if s.endswith(("turbo","interpolation","v19.3-balanced","v19.4-restore","v19.4-control","v19.5-quality","v19.5-balanced","v19.5-fast")) else "Native frames")
+      for MODELS_BASE in [dict(id="wan2.2-i2v-a14b-uncensored-lightx2v",price="local",modalities=["text","image"])]
+      for s in V192],
     {"id": "wan2.2-i2v-a14b-uncensored-base", "display": "Wan 2.2 I2V A14B Uncensored, 40 steps CFG (local)",
      "speed": "1-2 h", "strengths": "No speed adapter", "price": "local", "modalities": ["text", "image"]},
 ]
@@ -60,8 +65,8 @@ class NovaLocalVideoProvider(VideoGenProvider):
         return MODELS[0]["id"]
 
     def capabilities(self) -> dict[str, Any]:
-        return {"modalities": ["text", "image"], "aspect_ratios": ASPECTS, "resolutions": ["480p", "720p"],
-                "max_duration": 7, "min_duration": 1, "supports_audio": False, "supports_negative_prompt": True,
+        return {"modalities": ["text", "image"], "aspect_ratios": ASPECTS, "resolutions": ["480p", "720p", "960x960"],
+                "max_duration": 8, "min_duration": 1, "supports_audio": False, "supports_negative_prompt": True,
                 "supports_seed": True, "supports_upscale": False, "max_reference_images": 0}
 
     def get_setup_schema(self) -> dict[str, Any]:
@@ -77,14 +82,16 @@ class NovaLocalVideoProvider(VideoGenProvider):
         if not isinstance(prompt, str) or not prompt.strip():
             return error_response(error="prompt is required", error_type="invalid_request", provider=self.name)
         fps = 16
-        frames = 81 if not duration else max(5, min(int(duration) * fps, 112)) // 4 * 4 + 1
+        frames = 81 if not duration else max(5, min(int(duration) * fps, 128)) // 4 * 4 + 1
         req = {"kind": "video" if image_url else "chain", "prompt": prompt.strip(),
                "images": [image_url] if image_url else [], "aspect": aspect,
                "resolution": "720p" if resolution in ("720p", "768p", "1080p") else "480p",
                "frames": frames, "fps": fps, "negative": negative_prompt, "source": "hermes",
                "quality": "full" if str(model).endswith("-base") else "turbo"}
         profile = kwargs.get("speed_profile")
-        for suffix in ("balanced", "turbo-fp8", "auto"):
+        if resolution == "960x960":
+            req.update(width=960, height=960, aspect="1:1", resolution="960x960")
+        for suffix in V192 + ("balanced", "turbo-fp8", "auto"):
             if str(model).endswith("-" + suffix):
                 profile = profile or suffix
         if profile:

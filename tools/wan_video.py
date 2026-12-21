@@ -49,6 +49,7 @@ from __future__ import annotations
 import argparse
 import gc
 import hashlib
+import math
 import json
 import os
 import struct
@@ -475,7 +476,7 @@ def _out_base(args) -> Path:
     return out
 
 
-def save_video(frames, out: Path, fps: int, encoder: str = "x264", log=log) -> str:
+def save_video(frames, out: Path, fps: float, encoder: str = "x264", log=log, crf: int | None = None) -> str:
     """x264 (default, unchanged quality: diffusers export_to_video quality 5) or NVENC (opt-in)."""
     import numpy as np
     from diffusers.utils import export_to_video
@@ -493,6 +494,14 @@ def save_video(frames, out: Path, fps: int, encoder: str = "x264", log=log) -> s
         except Exception as error:  # driver/ffmpeg build without NVENC: fall back, never fail the job
             log(f"NVENC export failed ({error}); falling back to x264")
     frames = np.asarray(frames)
+    if crf is not None:         # V19.5: the stock "quality 5" is CRF 25, which smears fine texture
+        import imageio
+
+        with imageio.get_writer(str(out), fps=fps, codec="libx264", quality=None, macro_block_size=1,
+                                output_params=["-crf", str(crf), "-preset", "slow"]) as w:
+            for f in frames:
+                w.append_data(f if f.dtype == np.uint8 else (np.clip(f, 0, 1) * 255).astype(np.uint8))
+        return f"x264 crf {crf}"
     if frames.dtype == np.uint8:
         # V18: frames already converted on the GPU (frames_to_uint8). Same writer and parameters as
         # diffusers.utils.export_to_video (quality 5, bitrate None, macro_block_size 16).
@@ -811,8 +820,22 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
     torch.manual_seed(args.seed)
     width, height = snap(args.width), snap(args.height)
     frames = ((args.frames - 1) // 4) * 4 + 1  # Wan needs 4k+1 frames
+    output_frames = frames
+    if args.interpolate > 1:
+        import wan_interpolation
+        from wan_highres import native_frames
+        wan_interpolation.runtime()
+        frames = native_frames(output_frames, args.interpolate)
+        log(f"RIFE {args.interpolate}x: {frames} native -> {output_frames} output at {args.fps} FPS")
     with tel.stage("image_preprocess", gpu=False):
-        image = fit_image(Image.open(args.image), width, height)
+        if args.image_fit == "legacy":
+            image = fit_image(Image.open(args.image), width, height)
+        else:
+            import wan_quality
+
+            image, width, height, note = wan_quality.fit_image(Image.open(args.image), width, height, args.image_fit)
+            if note:
+                log(f"Input picture: {note}")
     log(f"{width}x{height}, {frames} frames, seed {args.seed}, engine {args.engine}, profile {args.speed_profile}, "
         f"{'LightX2V ' + str(args.steps) + ' steps' if args.lightx2v else 'base ' + str(args.steps) + ' steps'}")
     gpu = _gpu_info(device)
@@ -829,6 +852,7 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
     import wan_memory
 
     mm = wan_memory.MemoryManager(device if cuda else None, budget, log=log, tel=tel, guard=args.memory_guard)
+    initial_shared = mm.gpu().get("own_shared_gb") if cuda else None
     ram0 = mm.ram()
     records["ram_avail_start_gb"] = ram0.get("ram_avail_gb")
     if cuda:
@@ -843,7 +867,7 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
     # V15: auto performance controller (explicit flags win; exact unless --quality-pref says otherwise)
     autotune_rec = None
     history = []
-    if args.speed_profile == "auto" and optimized:
+    if args.speed_profile in ("auto","v19.2-auto") and optimized:
         import wan_attention
         import wan_autotune
 
@@ -881,6 +905,13 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
     slots = args.stream_slots
     if args.triple_buffer:
         slots = max(slots, 3)
+    if cuda and optimized and args.chunk == "auto-safe":
+        # V19.5: the largest chunk that leaves 0.6 GiB of the budget unused (allocator fragmentation is what
+        # pushed the 65-frame run into shared memory); the maths is identical for every chunk
+        safe = wan_vram.plan(width, height, frames, max(budget - 0.6, 1.0), chunk="auto",
+                             inplace=not args.step_cache, stream_slots=slots, resident_blocks=0,
+                             candidates=(10800, 8192, 6144, 4096, 3072, 2048, 1024))
+        args.chunk = str(safe.chunk) if safe.fits and safe.chunk else "auto"
     if cuda:
         chunk = None if not optimized else ("auto" if args.chunk in ("auto", "auto-max") else
                                             (None if args.chunk in ("off", "0") else int(args.chunk)))
@@ -927,12 +958,34 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
 
     blocks_cfg = None
     attention = None
+    temporal = None
     if optimized:
         import wan_attention
         import wan_blocks
 
+        if (cuda and args.speed_profile in ("v19.2-native","v19.2-highres") and args.history=="on"
+                and args.temporal=="dense" and "attention" not in explicit):
+            from wan_highres import choose_backend
+            tables = sorted((OUT_DIR/"attention").glob("*.json"),reverse=True)
+            q_size = min(plan_.tokens,plan_.chunk or plan_.tokens)
+            if args.speed_profile=="v19.2-highres" and "chunk" not in explicit:
+                q_size = min(16384,q_size)
+            for table in tables[:10]:
+                try:
+                    choice = choose_backend(json.loads(table.read_text(encoding="utf-8")),plan_.tokens,
+                                            q_size,gpu.get("gpu"),str(torch.__version__))
+                except (ValueError,TypeError,AttributeError,OSError):
+                    continue
+                if choice:
+                    args.attention = choice
+                    log(f"Attention: selected {choice} from {table.name} at {q_size} x {plan_.tokens}")
+                break
         attention = wan_attention.Attention(args.attention, args.allow_approximate, log=log,
-                                            fallback=args.attention_fallback)
+                                            fallback=args.attention_fallback,
+                                            dense_layers=wan_attention.parse_index_list(args.dense_layers),
+                                            dense_steps=wan_attention.parse_index_list(args.dense_steps),
+                                            cross_dense={"dense": True, "same": False}.get(args.cross_attention),
+                                            audit=args.attention_audit)
         if cuda:
             attention.setup(device)
         if attention.stats.get("setup_fallback"):
@@ -942,9 +995,50 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
         blocks_cfg = wan_blocks.BlockConfig(chunk=plan_.chunk if plan_ else None, inplace=not args.step_cache,
                                             rope_precision=args.rope_precision, attention=attention,
                                             telemetry=tel, cancelled=cancelled)
+        blocks_cfg.reuse_kv = args.speed_profile.startswith(("v19.2","v19.3","v19.4","v19.5"))
+        if args.speed_profile == "v19.2-highres" and "chunk" not in explicit:
+            blocks_cfg.chunk = min(blocks_cfg.chunk or 16384,16384)
+        if args.temporal != "dense":
+            log("WARNING: temporal sparse attention can replace the person or object between two frames "
+                "(measured 2026-12-20/21); use --temporal dense for quality")
+            from wan_highres import Temporal
+            plane = (width//16)*(height//16)
+            temporal = Temporal(args.temporal, plane, args.density, log, args.dense_every)
+            blocks_cfg.temporal = temporal
+            # Keep each query group local and inside the planned memory cap.
+            cap = blocks_cfg.chunk or plane
+            blocks_cfg.chunk = min(cap, plane*max(1,min(3,cap//plane)))
+            # Packed anchor + local KV requires two extra BF16 buffers.
+            # When they would consume the margin, use contiguous views only.
+            if plan_ and args.temporal == "sparse":
+                selected = min(plan_.tokens, plane*math.ceil(
+                    ((frames-1)//4+1)*max(args.density,args.low_density or 0)))
+                packed = selected*wan_vram.DIM*4
+                active = wan_vram.block_activation_bytes(plan_.tokens,blocks_cfg.chunk,not args.step_cache)
+                if (active+packed)/2**30 + plan_.weights_gb + .35 > budget:
+                    log("Sparse anchor packing exceeds headroom; using contiguous temporal windows")
+                    temporal.mode = temporal.stats["mode"] = "window"
+                    fallbacks.append(dict(what="temporal",why="KV packing headroom",to="window"))
+        resolved["chunk"] = blocks_cfg.chunk
+    guard = None
+    if args.denoise_guard == "on" and cuda and optimized:
+        import wan_quality
+
+        guard = wan_quality.DenoiseGuard(
+            gov, budget, lambda c: wan_vram.plan(width, height, frames, budget, chunk=c, inplace=not args.step_cache,
+                                                 stream_slots=slots, resident_blocks=resident).est_peak_gb,
+            blocks_cfg, device, physical=mm.physical_budget, log=log, fallbacks=fallbacks)
+        blocks_cfg.on_block = guard.on_block
     optimizations = wan_profiles.active_optimizations(args, resolved)
+    if temporal:
+        optimizations.append(f"{args.temporal} target {args.density:.0%}, dense every {args.dense_every}")
+    if args.interpolate > 1:
+        optimizations.append(f"RIFE {frames}->{output_frames}")
+    if guard is not None:
+        optimizations.append("denoise memory guard (exact)")
+    tel.progress(native_frames=frames, output_frames=output_frames, vae_dtype=args.vae_dtype)
     tel.progress(profile=args.speed_profile, optimizations=optimizations,
-                 approximate=bool(resolved.get("fp8_matmul") or args.attention == "sage" or args.vae_dtype != "fp32"))
+                 approximate=bool(temporal or args.interpolate > 1 or resolved.get("fp8_matmul") or args.attention in ("sage", "hybrid") or args.vae_dtype != "fp32"))
     log("Active: " + "; ".join(optimizations))
     eta = None
     if args.history == "on" and optimized:
@@ -966,7 +1060,12 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
     # 2. schedule and boundary
     boundary_step = None
     if args.lightx2v:
-        sigmas = comfy_beta_sigmas(args.steps, args.shift)
+        if args.sigma_schedule == "distill":
+            import wan_quality
+
+            sigmas = wan_quality.distill_sigmas(args.steps, args.shift)
+        else:
+            sigmas = comfy_beta_sigmas(args.steps, args.shift)
         scheduler = make_turbo_scheduler(sigmas)
         steps = len(sigmas)
         switch = min(max(args.switch_step, 1), steps)
@@ -1014,6 +1113,11 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
             log(f"VAE tile budget {b:.2f} GiB (physical VRAM limit {phys:.2f} GiB: other processes hold VRAM)")
         return b
 
+    def select_vae(kind, b):
+        if args.speed_profile.startswith(("v19.2","v19.3","v19.4","v19.5")) and args.vae_tiling == "measured":
+            return wan_vae.history_plan(width,height,frames,b,args.vae_dtype,kind,history,gpu.get("gpu"))
+        return wan_vae.tile_plan(width,height,args.vae_tiling,b,args.vae_dtype,kind=kind)
+
     vstate = {"parked": False}
     original_encode = vae.encode
 
@@ -1021,9 +1125,11 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
         def run():
             return original_encode(*a, **k)
 
+        if plan is None:
+            b = vae_budget()
+            plan = (select_vae("encode",b), b)
         res, rec = wan_vae.run_adaptive(vae, run, width, height, frames, "encode", args.vae_tiling,
-                                        vae_budget() if plan is None else plan[1], args.vae_dtype, vae_progress, log,
-                                        first_plan=plan[0] if plan is not None else None)
+                                        plan[1], args.vae_dtype, vae_progress, log, first_plan=plan[0])
         if args.vae_dtype != "fp32" and hasattr(res, "latent_dist") and not wan_vae.finite(res.latent_dist.mode()):
             log(f"VAE encode in {args.vae_dtype} produced NaN/Inf; recomputing in FP32")
             fallbacks.append({"what": "vae_encode", "from": args.vae_dtype, "to": "fp32", "why": "NaN/Inf"})
@@ -1051,7 +1157,7 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
         t_hash = time.perf_counter()
         try:
             b = vae_budget()
-            plan = wan_vae.tile_plan(width, height, args.vae_tiling, b, args.vae_dtype, kind="encode")
+            plan = select_vae("encode",b)
             key = wan_condcache.make_key(wan_condcache.tensor_digest(x), vae_id, args.vae_dtype, plan.as_dict())
         except Exception as error:
             log(f"Conditioning cache unavailable ({type(error).__name__}: {error})")
@@ -1112,9 +1218,12 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
     mm.preflight("LOADING_HIGH_EXPERT", need_ram_gb=wan_memory.EXPERT_RAM_GB)
     with tel.stage("load_high", gpu=False):
         high = load_expert(high_path, support, "transformer", lora_high, args.lora_strength, **common)
+        if guard is not None:
+            guard.wrap(high)
     eta.load_s = time.perf_counter() - t_load
     if cuda:
         mm.baseline_shared()          # pinned staging + CUDA host allocations: not spill
+    tel.progress(shared_baseline_gb=mm.shared_baseline)
     if weight_stream == "custom" and getattr(high, "_nova_streamer", None) is None:
         weight_stream = resolved["weight_stream"] = "diffusers"
     pipe = WanImageToVideoPipeline(tokenizer=None, text_encoder=None, vae=vae, scheduler=scheduler,
@@ -1167,6 +1276,10 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
                 after = _ram_avail_gb()
                 records["expert_release"].append({"when": "first low step", "gc_s": round(time.perf_counter() - t0, 2),
                                                   "ram_avail_gain_gb": round((after or 0) - (before or 0), 2)})
+            if guard is not None:
+                guard.before_step()
+            if attention is not None:
+                attention.step = i + 1
             tel.step_begin(i + 1, steps, "low" if state["switched"] else "high")
             state["open"] = True
 
@@ -1179,6 +1292,16 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
 
     def on_step_end(p, i, t, kwargs):
         rec = tel.step_end()
+        if temporal:
+            if temporal.disabled and not any(r.get("what")=="temporal" for r in fallbacks):
+                fallbacks.append(dict(what="temporal",why=temporal.stats["fallback"],to="dense"))
+            pairs = temporal.stats
+            tel.progress(actual_density=pairs["selected_pairs"]/max(1,pairs["full_pairs"]))
+            if torch.is_tensor(kwargs.get("latents")) and not wan_vae.finite(kwargs["latents"]):
+                raise ValueError("Nonfinite sparse latents. Retry with v19.2-native.")
+        if args.speed_profile.startswith("v19.5") and torch.is_tensor(kwargs.get("latents")) and \
+                not wan_vae.finite(kwargs["latents"]):
+            raise ValueError(f"Step {i + 1} produced NaN/Inf latents; retry with the v19.5-quality profile")
         state["open"] = False
         state.setdefault("done", []).append(i)
         if state["first_step"] is None:
@@ -1244,12 +1367,17 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
                 with tel.stage("load_low", gpu=False):
                     p.transformer_2 = load_expert(low_path, support, "transformer_2", lora_low, args.lora_strength,
                                                   **common)
+                    if guard is not None:
+                        guard.wrap(p.transformer_2)
                 reb["r"] = make_rebalancer(p.transformer_2)
                 st2 = getattr(p.transformer_2, "_nova_streamer", None)
                 if inherit:
                     log("Residency: low expert starts with zero resident blocks; its own measured peak is required")
             watch(p.transformer_2)
             state["switched"] = True
+            if temporal and args.low_density is not None:
+                temporal.density = args.low_density
+                temporal.stats["low_target"] = args.low_density
             stage("denoise", "low-noise expert")
         return {}
 
@@ -1265,6 +1393,9 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
             ).frames
     for h in hook_handles:
         h.remove()
+    if guard is not None:
+        guard.restore()
+        records["denoise_guard"] = guard.stats
     if not state["switched"] and boundary > 0:
         log("Warning: the low-noise expert was never used (boundary not reached)")
     if cuda:
@@ -1316,8 +1447,9 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
                 return vae.decode(z, return_dict=False)[0]
 
             if optimized:
+                b = vae_budget()
                 video, rec = wan_vae.run_adaptive(vae, run_decode, width, height, frames, "decode", args.vae_tiling,
-                                                  vae_budget(), args.vae_dtype, vae_progress, log)
+                                                  b, args.vae_dtype, vae_progress, log, first_plan=select_vae("decode",b))
                 if args.vae_dtype != "fp32" and not wan_vae.finite(video):
                     log(f"VAE decode in {args.vae_dtype} produced NaN/Inf; recomputing in FP32")
                     fallbacks.append({"what": "vae_decode", "from": args.vae_dtype, "to": "fp32", "why": "NaN/Inf"})
@@ -1332,7 +1464,13 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
             conv = None
             if args.frame_convert == "gpu":
                 try:
-                    conv = frames_to_uint8(pipe.video_processor, video)
+                    if args.speed_profile.startswith(("v19.2","v19.3","v19.4","v19.5")) and video.shape[2] > 8:
+                        # Keep fp32 denormalization temporaries bounded on large outputs.
+                        conv = np.empty((frames,height,width,3), dtype=np.uint8)
+                        for start in range(0,frames,8):
+                            conv[start:start+8] = frames_to_uint8(pipe.video_processor, video[:,:,start:start+8])
+                    else:
+                        conv = frames_to_uint8(pipe.video_processor, video)
                 except Exception as error:      # never fail a job over the faster conversion
                     log(f"GPU frame conversion failed ({type(error).__name__}: {error}); using the standard path")
                     conv = None
@@ -1341,9 +1479,34 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
         vae.to("cpu")
         free()
     vae_progress.close()
-    stage("encode_mp4", args.video_encoder)
-    with tel.stage("mp4_encode", gpu=False):
-        used = save_video(video, out, args.fps, args.video_encoder)
+    if args.interpolate > 1:
+        del lat, z, latents, pipe
+        free()
+        if video.dtype != np.uint8:
+            video = (np.clip(video,0,1)*255).astype(np.uint8)
+        if len(video) != frames:
+            raise RuntimeError("Unexpected native frame count")
+        if args.save_native == "on":
+            native = out.with_name(out.stem + ".native.mp4")
+            with tel.stage("native_mp4", gpu=False):
+                save_video(video, native, args.fps / args.interpolate, "x264", crf=args.video_crf)
+            records["native_video"] = str(native)
+            log(f"Native frames before interpolation: {native.name} ({frames} frames)")
+        started = time.perf_counter()
+        def pair_done(i):
+            eta_s = (time.perf_counter()-started)*(frames-1-i)/i
+            stage("interpolate", f"RIFE {i}/{frames-1} pairs, ETA {eta_s:.0f}s")
+            tel.progress(rife_pair=i, rife_total=frames-1, rife_eta_s=round(eta_s,1))
+        stage("interpolate", f"RIFE {frames} -> {output_frames}")
+        with tel.stage("rife_mp4", gpu=False):
+            wan_interpolation.render(video,out,args.fps,args.interpolate,pair_done,
+                                    batch=args.speed_profile=="v19.4-restore" or args.speed_profile.startswith("v19.5"),
+                                    log=log,crf=args.video_crf)
+        used = "x264+rife"
+    else:
+        stage("encode_mp4", args.video_encoder)
+        with tel.stage("mp4_encode", gpu=False):
+            used = save_video(video, out, args.fps, args.video_encoder, crf=args.video_crf)
     del video
     peak_alloc = peak_res = None
     if cuda:
@@ -1351,7 +1514,9 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
         peak_alloc = max(pre[0], torch.cuda.max_memory_allocated(device)) / 2**30
         peak_res = max(pre[1], torch.cuda.max_memory_reserved(device)) / 2**30
     meta = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items() if not k.startswith("_")}
-    meta.update(width=width, height=height, frames=frames, boundary_ratio=boundary, video_encoder_used=used,
+    meta.update(width=width, height=height, frames=output_frames, native_frames=frames,
+                shared_initial_gb=initial_shared, shared_baseline_gb=mm.shared_baseline,
+                temporal_stats=temporal.stats if temporal else None, boundary_ratio=boundary, video_encoder_used=used,
                 high=high_path.name, low=low_path.name, seconds=round(time.perf_counter() - state["t0"], 1),
                 total_seconds=round(time.perf_counter() - t_start, 1),
                 time_to_first_step=round(state["first_step"], 1) if state["first_step"] else None,
@@ -1381,6 +1546,8 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
                 embed_cache_hit=(tel.state.get("cache") or {}).get("text") == "hit",
                 expert_prefetch=records.get("expert_prefetch"),
                 stream_totals=_stream_totals(streamer_stats, tel),
+                attention_audit=attention.audit_rows() if attention is not None and attention.audit is not None else None,
+                denoise_guard=records.get("denoise_guard"), native_video=records.get("native_video"),
                 perf_report=str(out.with_suffix("")) + ".perf.md", **gpu)
     if blocks_cfg is not None:
         meta["chunked_blocks"] = dict(blocks_cfg.stats)
@@ -1492,7 +1659,7 @@ def parse(argv=None):
     p.add_argument("--out")
     p.add_argument("--plan", action="store_true", help="check files and schedule without loading any model")
     p.add_argument("--verify", action="store_true", help="also SHA-256 the checkpoints (slow)")
-    # ---- Round V1-V10 engine options (see docs/notes/VIDEO-ENGINE-AUDIT.md); every one can be turned off
+    # ---- Round V1-V10 engine options (see VIDEO-ENGINE-AUDIT.md); every one can be turned off
     g = p.add_argument_group("Nova video engine (Round V1-V10)")
     g.add_argument("--engine", choices=("optimized", "baseline"), default="optimized",
                    help="optimized: exact chunked blocks + VRAM governor + early VAE release; "
@@ -1510,9 +1677,9 @@ def parse(argv=None):
                    help="do not set the per-process allocator cap (allows driver sysmem fallback)")
     g.add_argument("--force", action="store_true", help="baseline: run even if the VRAM estimate does not fit")
     g.add_argument("--chunk", default="auto",
-                   help="tokens per chunk in the optimized block: auto | auto-max (also tries 24k-48k) | N | off")
+                   help="tokens per chunk in the optimized block: auto | auto-safe (V19.5: keeps 0.6 GiB free) | auto-max (also tries 24k-48k) | N | off")
     g.add_argument("--attention", default="auto",
-                   choices=("auto", "sdpa", "flash", "efficient", "cudnn", "sage", "reference"))
+                   choices=("auto", "sdpa", "flash", "efficient", "cudnn", "sage", "hybrid", "reference"))
     g.add_argument("--allow-approximate", action="store_true", help="permit approximate kernels (sage)")
     g.add_argument("--rope-precision", choices=("fp64", "fp32"), default="fp64")
     g.add_argument("--weight-stream", choices=("diffusers", "custom"), default="diffusers",
@@ -1531,7 +1698,7 @@ def parse(argv=None):
     # ---- Round V11-V15 (see VIDEO-ENGINE-V11-V15.md); defaults keep the pre-V11 behaviour
     v = p.add_argument_group("Nova video engine (Round V11-V15)")
     v.add_argument("--speed-profile", default="quality",
-                   help="quality (default, exact, unchanged) | balanced (custom stream + cuDNN + BF16) | "
+                   help="v19.2-{native,highres,sparse,interpolation,turbo,auto} (FP8 except auto) | quality (default, exact, unchanged) | balanced (custom stream + cuDNN + BF16) | "
                         "turbo-fp8 (+ FP8 matmul, APPROXIMATE) | auto (V15 controller, EXPERIMENTAL)")
     v.add_argument("--quality-pref", choices=("exact", "balanced", "fast"), default="exact",
                    help="auto profile: what the controller may enable (fast = approximate knobs allowed)")
@@ -1578,12 +1745,57 @@ def parse(argv=None):
                         "when free RAM >= file size + 6 GB; stops under RAM pressure")
     v.add_argument("--history", choices=("on", "off"), default="on",
                    help="append measured results to outputs\\wan\\perf-history.jsonl (used by --speed-profile auto)")
+    x.add_argument("--temporal", choices=("dense","sparse","window"), default="dense")
+    x.add_argument("--density", type=float, default=0.5)
+    x.add_argument("--low-density", type=float, help="Override density for the low-noise expert")
+    x.add_argument("--dense-every", type=int, default=5)
+    x.add_argument("--interpolate", type=int, choices=(1,2,4), default=1)
+    y = p.add_argument_group("Nova video engine (Round V19.5, quality recovery)")
+    y.add_argument("--image-fit", choices=("legacy", "crop", "aspect", "pad"), default="legacy",
+                   help="aspect: keep the whole picture, video size follows its proportions inside the same pixel "
+                        "budget (as official Wan I2V); pad: borders; crop: centre crop; legacy: crop without EXIF")
+    y.add_argument("--sigma-schedule", choices=("beta", "distill"), default="beta",
+                   help="LightX2V steps: beta = checkpoint author's workflow; distill = LightX2V training timesteps")
+    y.add_argument("--dense-layers", default="", help="INT8 attention modes: 0-based blocks kept exact, e.g. 0,1,38-39")
+    y.add_argument("--dense-steps", default="", help="INT8 attention modes: 1-based steps kept exact, e.g. 1")
+    y.add_argument("--cross-attention", choices=("auto", "dense", "same"), default="auto",
+                   help="auto: exact in hybrid mode, same kernel as self-attention otherwise")
+    y.add_argument("--attention-audit", action="store_true",
+                   help="diagnostics (slower): generate with the exact kernel and record the INT8 error per layer/step")
+    y.add_argument("--denoise-guard", choices=("on", "off"), default="off",
+                   help="limit allocator growth per step, repeat a step with a smaller chunk on OOM, hand back "
+                        "expert file pages when RAM runs out (exact maths)")
+    y.add_argument("--video-crf", type=int, default=None, help="x264 CRF of the MP4 (default: stock quality 5 = CRF 25)")
+    y.add_argument("--save-native", choices=("on", "off"), default="off",
+                   help="with --interpolate: also save the generated frames before RIFE")
     argv_list = list(sys.argv[1:] if argv is None else argv)
     args = p.parse_args(argv_list)
     import wan_profiles
 
     args._explicit = wan_profiles.explicit_dests(p, argv_list)
     wan_profiles.apply(args, args._explicit, log=None)
+    if args.speed_profile.startswith(("v19.2","v19.3","v19.4","v19.5")) or args.interpolate != 1:
+        from wan_highres import native_frames
+        try:
+            native_frames(args.frames, args.interpolate)
+        except ValueError as exc:
+            p.error(str(exc))
+        if min(args.width,args.height,args.fps) <= 0 or args.width%16 or args.height%16:
+            p.error("Use positive multiples of 16 and positive FPS")
+    if args.temporal != "dense" and (not args.allow_approximate or args.engine != "optimized"):
+        p.error("Temporal sparsity needs --engine optimized --allow-approximate")
+    if args.low_density is not None and not 0 < args.low_density <= 1:
+        p.error("Invalid low expert density")
+    if args.video_crf is not None and not 0 <= args.video_crf <= 40:
+        p.error("--video-crf must be 0..40")
+    import wan_attention
+
+    try:
+        wan_attention.parse_index_list(args.dense_layers), wan_attention.parse_index_list(args.dense_steps)
+    except ValueError as exc:
+        p.error(str(exc))
+    if not 0 < args.density <= 1 or args.dense_every < 0:
+        p.error("Invalid density or dense interval")
     if str(args.resident_blocks) != "auto":
         try:
             args.resident_blocks = int(args.resident_blocks)

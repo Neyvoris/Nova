@@ -241,6 +241,42 @@ def measured_plan(width: int, height: int, budget_gb: float | None, dtype: str =
     return p
 
 
+def history_plan(width, height, frames, budget, dtype, kind, history, gpu):
+    """Only reuse matching 64-overlap layouts that still fit current physical memory."""
+    from statistics import median
+    samples, failed = {}, set()
+    for rec in history:
+        if (rec.get("width"),rec.get("height"),rec.get("frames"),rec.get("gpu")) != (width,height,frames,gpu):
+            continue
+        for obs in rec.get("vae") or ():
+            if obs.get("kind") != kind or obs.get("dtype") != dtype:
+                continue
+            geom = tuple(obs.get("geometry") or ())
+            if len(geom) != 4 or not all(isinstance(i,int) and i>0 for i in geom):
+                continue
+            if not obs.get("ok"):
+                failed.add(geom)
+            elif rec.get("ok") and not rec.get("rejected") and obs.get("s"):
+                samples.setdefault(geom,[]).append(obs["s"])
+    base = measured_plan(width,height,budget,dtype,exclude=failed,kind=kind)
+    key = (base.tile_h,base.tile_w,base.stride_h,base.stride_w)
+    if len(samples.get(key,())) < 2:
+        return base
+    best, limit = base, median(samples[key])*.95
+    for _,_,th,tw,sh,sw in candidates(height,width,64):
+        geom = (th,tw,sh,sw)
+        times = samples.get(geom,())
+        if geom in failed or len(times)<2 or median(times)>=limit:
+            continue
+        if tile_reserved_gb(min(th,height)*min(tw,width),dtype,kind)>budget:
+            continue
+        if th>=height and tw>=width:
+            continue
+        best = _plan("measured",height,width,th,tw,sh,sw,64,dtype,"matched VAE timing history")
+        limit = median(times)
+    return best
+
+
 def apply(vae, plan: TilePlan) -> None:
     if plan.tiling:
         vae.enable_tiling(tile_sample_min_height=plan.tile_h, tile_sample_min_width=plan.tile_w,

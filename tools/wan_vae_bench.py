@@ -13,6 +13,7 @@ def main():
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--frames", type=int, default=49)
     parser.add_argument("--tiles", nargs="+", default=["480x480", "448x448", "416x416", "384x384"])
+    parser.add_argument("--precisions", nargs="+", choices=("fp32","bf16","fp16"), default=["fp32"])
     parser.add_argument("--run", action="store_true", help="Load the VAE and run the GPU benchmark")
     args = parser.parse_args()
     path = Path(args.latents)
@@ -45,13 +46,17 @@ def main():
         mean = torch.tensor(vae.config.latents_mean, device="cuda").view(1, vae.config.z_dim, 1, 1, 1)
         std = torch.tensor(vae.config.latents_std, device="cuda").view(1, vae.config.z_dim, 1, 1, 1)
         z = lat * std + mean
-        for mode in args.tiles:
+        for dtype,mode in ((d,m) for d in args.precisions for m in args.tiles):
+            dt = wan_vae.set_dtype(vae,dtype)
+            sample = z.to(dt)
+            video = current = None
+            torch.cuda.synchronize()
             print(f"Decoding with {mode}...", flush=True)
             torch.cuda.reset_peak_memory_stats()
             start = time.perf_counter()
             try:
-                video, record = wan_vae.run_adaptive(vae, lambda: vae.decode(z, return_dict=False)[0],
-                    args.width, args.height, args.frames, "decode", mode, 4.0)
+                video, record = wan_vae.run_adaptive(vae, lambda: vae.decode(sample, return_dict=False)[0],
+                    args.width, args.height, args.frames, "decode", mode, 4.0, dtype=dtype)
                 torch.cuda.synchronize()
                 seconds = time.perf_counter() - start
                 current = video.float().cpu()
@@ -60,13 +65,26 @@ def main():
                 diff = 0.0 if reference is None else float((current - reference).abs().mean())
                 if reference is None:
                     reference = current
+                layout = record["plan"]
+                # Compare gradients at actual tile boundaries to the same positions in the reference.
+                seams = []
+                for axis,stride in ((-1,layout["stride_w"]),(-2,layout["stride_h"])):
+                    for pos in range(stride,current.shape[axis],stride):
+                        if not layout["tiling"]:
+                            break
+                        grad = current.select(axis,pos)-current.select(axis,pos-1)
+                        ref_grad = reference.select(axis,pos)-reference.select(axis,pos-1)
+                        seams.append(float((grad-ref_grad).abs().mean()))
                 result = {"tile": mode, "seconds": seconds, "peak_alloc_gib": torch.cuda.max_memory_allocated()/2**30,
                           "peak_reserved_gib": torch.cuda.max_memory_reserved()/2**30,
-                          "mean_absolute_difference_vs_first": diff, "plan": record}
+                          "mean_absolute_difference_vs_first": diff, "plan": record,
+                          "worst_seam_gradient_mae_vs_first": max(seams,default=None)}
                 del video, current
             except (torch.cuda.OutOfMemoryError, ValueError) as error:
                 result = {"tile": mode, "error": str(error)}
                 vae.clear_cache()
+            result["precision"] = dtype
+            video = current = None
             results.append(result)
             (out / "results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
             print(json.dumps(result, default=str), flush=True)

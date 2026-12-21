@@ -20,6 +20,10 @@ Modes (--attention):
   cudnn      cuDNN only (exact; speed not yet benchmarked here).
   sage       comfy_kitchen INT8 attention. APPROXIMATE: needs --allow-approximate and passes a
              numerical self-check against the exact kernel before use.
+  hybrid     V19.5: INT8 (sage) self-attention only where it is tolerated; cross-attention, the listed
+             dense_layers and the listed dense_steps use an exact kernel (cuDNN, else memory-efficient).
+             APPROXIMATE (needs --allow-approximate). wan_blocks tells this class which attention, layer
+             and step is running through .context(); without a context everything runs dense.
   reference  MATH (exact reference, small tensors / tests only; refuses large inputs).
 
 Every call takes q [B, Lq, H, D] and k, v [B, Lk, H, D] (the diffusers layout) and returns
@@ -29,7 +33,7 @@ from __future__ import annotations
 
 import math
 
-MODES = ("auto", "sdpa", "flash", "efficient", "cudnn", "sage", "reference")
+MODES = ("auto", "sdpa", "flash", "efficient", "cudnn", "sage", "hybrid", "reference")
 REFERENCE_LIMIT_BYTES = 1 << 30
 
 
@@ -75,12 +79,27 @@ def _fused_choice(q, k, v) -> str:
     return names.get(int(torch._fused_sdp_choice(q, k, v)), "unknown")
 
 
+def parse_index_list(text) -> frozenset:
+    """"0,1,36-39" -> {0, 1, 36, 37, 38, 39} (layers are 0-based, steps are 1-based)."""
+    out = set()
+    for part in str(text or "").replace(" ", "").split(","):
+        if not part:
+            continue
+        a, dash, b = part.partition("-")
+        lo, hi = int(a), int(b) if dash else int(a)
+        if lo < 0 or hi < lo:
+            raise ValueError(f"invalid index range {part!r}")
+        out.update(range(lo, hi + 1))
+    return frozenset(out)
+
+
 class Attention:
     """fallback=True (Round V11 default): a backend that is unavailable at setup, or that refuses a
     shape at run time, is replaced by memory-efficient SDPA (exact) and the reason is counted in
     self.stats instead of failing the job. fallback=False restores the strict Round V4 behaviour."""
 
-    def __init__(self, mode: str = "auto", allow_approximate: bool = False, log=print, fallback: bool = True):
+    def __init__(self, mode: str = "auto", allow_approximate: bool = False, log=print, fallback: bool = True,
+                 dense_layers=(), dense_steps=(), cross_dense: bool | None = None, audit: bool = False):
         if mode not in MODES:
             raise ValueError(f"--attention must be one of {MODES}")
         self.mode = mode
@@ -92,7 +111,24 @@ class Attention:
         self.resolved = None
         self.caps = {}
         self.reported = False
-        self.stats = {"calls": 0, "fallback_calls": 0, "reasons": {}, "setup_fallback": None}
+        # V19.5 per-call precision policy (only read in the INT8 modes)
+        self.dense_layers = frozenset(dense_layers)
+        self.dense_steps = frozenset(dense_steps)
+        self.cross_dense = (mode == "hybrid") if cross_dense is None else cross_dense
+        self.kind, self.layer, self.step = None, None, None
+        self.audit = {} if audit else None        # diagnostics: exact result is used, INT8 only measured
+        self.stats = {"int8_calls": 0, "dense_calls": 0, "calls": 0, "fallback_calls": 0, "reasons": {}, "setup_fallback": None}
+
+    def context(self, kind: str, layer: int) -> None:
+        """Called by wan_blocks before self- and cross-attention of every block."""
+        self.kind, self.layer = kind, layer
+
+    def use_int8(self) -> bool:
+        if self.mode == "sage":
+            return not (self.cross_dense and self.kind == "cross")
+        if self.mode != "hybrid" or self.kind != "self":
+            return False
+        return self.layer not in self.dense_layers and self.step not in self.dense_steps
 
     def _note(self, reason: str) -> None:
         r = self.stats["reasons"]
@@ -138,13 +174,18 @@ class Attention:
             self.resolved = self.mode
         elif self.mode == "reference":
             self.backends, self.resolved = [be.MATH], "reference(math)"
-        elif self.mode == "sage":
+        elif self.mode in ("sage", "hybrid"):
             if not self.allow_approximate:
-                raise AttentionUnavailable("--attention sage is approximate (INT8); add --allow-approximate to use it")
+                raise AttentionUnavailable(f"--attention {self.mode} is approximate (INT8); add --allow-approximate to use it")
             if not self.caps.get("sage_int8"):
                 raise AttentionUnavailable("comfy_kitchen INT8 attention is not available on this GPU/build")
             self._validate_sage(device)
-            self.backends, self.resolved = [be.EFFICIENT_ATTENTION], "sage-int8(approx)"
+            if self.mode == "hybrid":
+                dense = "cudnn" if self.caps.get("cudnn") else "efficient"
+                self.backends = [be.CUDNN_ATTENTION if dense == "cudnn" else be.EFFICIENT_ATTENTION]
+                self.resolved = f"hybrid(int8 self + {dense} cross/sensitive)"
+            else:
+                self.backends, self.resolved = [be.EFFICIENT_ATTENTION], "sage-int8(approx)"
         self.log(f"Attention: mode {self.mode} -> {self.resolved}; caps {self.caps}")
         return self.resolved
 
@@ -180,7 +221,9 @@ class Attention:
             except Exception:
                 pass
         self.stats["calls"] += 1
-        if self.mode == "sage":
+        int8 = self.use_int8()
+        self.stats["int8_calls" if int8 else "dense_calls"] += 1
+        if int8:
             import comfy_kitchen as ck
 
             try:
@@ -201,7 +244,23 @@ class Attention:
             if not self.fallback or self.mode in ("efficient", "reference", "auto"):
                 raise
             return self._fallback_call(qt, kt, vt, f"{self.mode}:shape{tuple(qt.shape[2:])}x{kt.shape[2]}")
+        if self.audit is not None:
+            self._audit(qt, kt, vt, out)
         return out.transpose(1, 2)
+
+    def _audit(self, qt, kt, vt, out) -> None:
+        """Error energy of the INT8 kernel on the real activations, per step, kind and layer."""
+        import comfy_kitchen as ck
+
+        d = (ck.int8_attention(qt, kt, vt).float() - out.float()).square().sum().item()
+        n = out.float().square().sum().item()
+        rec = self.audit.setdefault((self.step, self.kind, self.layer), [0.0, 0.0])
+        rec[0] += d
+        rec[1] += n
+
+    def audit_rows(self) -> list[dict]:
+        return [{"step": s, "kind": k, "layer": l, "rel_err": round((d / max(n, 1e-12)) ** 0.5, 5)}
+                for (s, k, l), (d, n) in sorted((self.audit or {}).items(), key=lambda x: str(x[0]))]
 
     def _fallback_call(self, qt, kt, vt, reason):
         import torch.nn.functional as F

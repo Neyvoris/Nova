@@ -84,6 +84,7 @@ _STAGE_MAP = {
     "image_to_tensor": None, "vae_encode": "VAE_ENCODING",
     "swap_experts": "SWITCHING_EXPERTS", "load_low": "LOADING_LOW_EXPERT",
     "free_experts": "VAE_DECODING", "decode": "VAE_DECODING", "vae_decode": "VAE_DECODING",
+    "interpolate": "VIDEO_ENCODING",
     "encode_mp4": "VIDEO_ENCODING", "mp4_encode": "VIDEO_ENCODING", "saving": "SAVING",
     "finished": "FINISHED", "failed": "FAILED", "cancelled": "CANCELLED",
 }

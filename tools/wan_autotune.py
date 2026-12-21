@@ -79,12 +79,14 @@ def config_key(rec: dict) -> str:
         parts.append(f"vae={rec['vae_tiling']}")
     if rec.get("vae_dtype") not in (None, "fp32"):
         parts.append(f"vae_{rec['vae_dtype']}")
+    if rec.get("temporal", "dense") != "dense" or rec.get("interpolate", 1) != 1:
+        parts.append(f"{rec.get('temporal')}-x{rec.get('interpolate')}")
     return ",".join(parts)
 
 
 def from_meta(meta: dict, source: str = "run") -> dict:
     """History record from a wan_video.py result meta (the <video>.json)."""
-    w, h, f = meta.get("width"), meta.get("height"), meta.get("frames")
+    w, h, f = meta.get("width"), meta.get("height"), meta.get("native_frames", meta.get("frames"))
     stages = meta.get("stage_seconds") or {}
     att = meta.get("attention")
     if isinstance(att, dict):
@@ -114,6 +116,8 @@ def from_meta(meta: dict, source: str = "run") -> dict:
            "time_to_first_step": meta.get("time_to_first_step"),
            # V19.1: VAE tile timings, shared-memory peak, cache and cap state for rejection + tile selection
            "vae": vae_timings(meta.get("vae_runs")), "peak_shared_gb": meta.get("peak_shared_gb"),
+           "shared_baseline_gb": meta.get("shared_baseline_gb"), "shared_initial_gb": meta.get("shared_initial_gb"),
+           "temporal": meta.get("temporal", "dense"), "interpolate": meta.get("interpolate", 1),
            "physical_cap_gb": meta.get("physical_cap_gb"), "cond_cache": meta.get("cond_cache"),
            "error": meta.get("error")}
     rec["key"] = config_key(rec)
@@ -132,8 +136,9 @@ def vae_timings(vae_runs) -> list[dict] | None:
         for att in run.get("attempts") or []:
             pl = att.get("plan") or {}
             out.append({"kind": run.get("kind"), "tile": f"{pl.get('tile_h')}x{pl.get('tile_w')}",
-                        "tiling": pl.get("tiling"), "tiles": pl.get("tiles"), "s": att.get("s"),
-                        "ok": bool(att.get("ok")), "dtype": run.get("dtype"), "budget_gb": run.get("budget_gb")})
+                        "tiling": pl.get("tiling"), "tiles": pl.get("tiles"),
+                        "geometry": [pl.get(n) for n in ("tile_h","tile_w","stride_h","stride_w")], "s": att.get("s"),
+                        "ok": bool(att.get("ok")) and not run.get("fp32_retry"), "dtype": run.get("dtype"), "budget_gb": run.get("budget_gb")})
     return out or None
 
 
@@ -145,7 +150,18 @@ def rejection(rec: dict, history: list[dict] | None = None) -> str | None:
     if not rec.get("ok", True):
         return None if "Cancel" in err else "failed"
     sh = rec.get("peak_shared_gb")
-    if isinstance(sh, (int, float)) and sh > SPILL_REJECT_GB:
+    base = rec.get("shared_baseline_gb")
+    initial = rec.get("shared_initial_gb")
+    if isinstance(sh, (int,float)) and isinstance(base, (int,float)) and base >= 0:
+        # Credit at most the observed two-slot staging footprint. An elevated
+        # initial reading or an oversized baseline must not conceal early spill.
+        allowed = min(base, 1.10)
+        if isinstance(initial, (int,float)):
+            allowed = min(allowed, max(0,base-initial) + 0.10)
+        growth = max(sh, base, initial or 0) - allowed
+        if growth > 0.5:
+            return f"suspected shared-memory spill (+{growth:.2f} GiB)"
+    elif isinstance(sh, (int, float)) and sh > SPILL_REJECT_GB:
         return f"shared-memory spill {sh:.2f} GiB"
     if history and rec.get("total_s") and rec.get("tokens"):
         best = [h.get("total_s") for h in history if h.get("ok") and h.get("tokens") == rec["tokens"]
@@ -419,6 +435,7 @@ def recommend(width: int, height: int, frames: int, steps: int = 4, pref: str = 
     caps = caps or {}
     history = history or []
     tokens = latent_tokens(width, height, frames)
+    history = [r for r in history if r.get("temporal","dense") == "dense" and r.get("interpolate",1)==1]
     rejected = rejected_keys(history, tokens, steps)
     rows = [r for r in clean_rows(history, tokens, steps) if r.get("key") not in rejected]
     ev, notes = [], []

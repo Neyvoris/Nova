@@ -376,6 +376,24 @@ class BlockStreamer:
             return None
         return post
 
+    # ------------------------------------------------------------- V19.5: restart after an aborted forward
+    def reset_after_abort(self) -> None:
+        """A forward pass died between a block's pre and post hook (CUDA OOM): forget slot ownership so that the
+        next pass starts at block 0. CPU weights are the originals, so nothing has to be restored."""
+        for sig in list(self.pending.values()):
+            sig.wait(timeout=600)
+        if self.error is not None:
+            raise RuntimeError(f"weight streamer loader failed: {self.error!r}") from self.error
+        self.torch.cuda.synchronize(self.device)
+        self.pending.clear()
+        self.block_slot.clear()
+        self.slot_block = [None] * self.slots
+        self.ready = [None] * self.slots
+        self.done = [None] * self.slots
+        self.busy = [False] * self.slots
+        self.ran = [True] * self.slots
+        self._request(self._next_streamed(self.resident - 1 if self.resident else -1))
+
     # ------------------------------------------------------------- Round V12: residency at safe points
     def _drain(self):
         """Wait until every enqueued H2D copy has been enqueued and finished (safe point only)."""

@@ -63,6 +63,45 @@ DESCRIPTIONS = {
 }
 
 
+V192 = ("native", "highres", "sparse", "interpolation", "turbo", "auto")
+for suffix in V192:
+    name = "v19.2-" + suffix
+    if suffix == "auto":
+        PROFILES[name] = dict(PROFILES["auto"])
+        DESCRIPTIONS[name] = "V19.2 dense auto, respects quality preference"
+        continue
+    temporal = "sparse" if suffix in ("sparse", "turbo") else "dense"
+    factor = 2 if suffix in ("interpolation", "turbo") else 1
+    PROFILES[name] = dict(PROFILES["v19.1"], temporal=temporal, interpolate=factor)
+    DESCRIPTIONS[name] = f"V19.2 FP8 (approximate), {temporal}, frame multiplier {factor}"
+    APPROXIMATE.add(name)
+PROFILES["v19.3-balanced"] = dict(PROFILES["v19.2-turbo"], attention="sage", interpolate=4,
+                                  density=.5, dense_every=5, attention_fallback=False)
+DESCRIPTIONS["v19.3-balanced"] = "Experimental Sage INT8 + temporal sparse + RIFE 4x"
+APPROXIMATE.add("v19.3-balanced")
+for name, factor in (("v19.4-control",4),("v19.4-restore",2)):
+    PROFILES[name] = dict(PROFILES["v19.1-exact"], attention="efficient", attention_fallback=False,
+                          temporal="dense", interpolate=factor, chunk="10800" if factor==4 else "8192")
+    DESCRIPTIONS[name] = f"BF16 dense efficient attention, RIFE {factor}x"
+# Round V19.5: three independent quality-recovery presets. Temporal sparse attention is off in all of them (it
+# replaced the person between two latent frames in the 2026-12-20 comparison). V19.1-V19.4 stay as they were.
+_V195 = dict(PROFILES["v19.1-exact"], attention="cudnn", attention_fallback=True, temporal="dense", chunk="auto-safe",
+             cross_attention="auto", dense_layers="", dense_steps="", sigma_schedule="beta", image_fit="aspect",
+             denoise_guard="on", video_crf=17, save_native="on", interpolate=2, allow_approximate=False)
+PROFILES["v19.5-quality"] = dict(_V195)
+PROFILES["v19.5-balanced"] = dict(_V195, attention="hybrid", allow_approximate=True)
+PROFILES["v19.5-fast"] = dict(_V195, attention="sage", fp8_matmul=True, fp8_amax="fast", allow_approximate=True,
+                              interpolate=4)
+DESCRIPTIONS["v19.5-quality"] = ("BF16 + exact dense cuDNN attention, half of the frames generated, RIFE 2x "
+                                 "(--interpolate 1 generates every frame)")
+DESCRIPTIONS["v19.5-balanced"] = "BF16 + INT8 self-attention, exact cross-attention, dense in time, RIFE 2x"
+DESCRIPTIONS["v19.5-fast"] = ("REDUCED QUALITY: INT8 attention + FP8 matmul, only a quarter of the frames generated, "
+                              "RIFE 4x (--temporal sparse is optional and may change the person)")
+APPROXIMATE |= {"v19.5-balanced", "v19.5-fast"}
+ALIASES["v19.5"] = "v19.5-quality"
+ALIASES["v19.2"] = "v19.2-native"
+
+
 def normalize(name) -> str:
     key = ALIASES.get(name, name)
     key = str(key).strip().lower() if key is not None else "quality"

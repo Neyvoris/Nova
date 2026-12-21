@@ -37,6 +37,9 @@ class BlockConfig:
     attention: object = None            # wan_attention.Attention
     telemetry: object = None            # wan_telemetry.Telemetry
     cancelled: object = None            # callable -> bool
+    temporal: object = None
+    reuse_kv: bool = False
+    on_block: object = None             # V19.5: host-side callable run at every block start (RAM guard)
     stats: dict = field(default_factory=lambda: {"blocks": 0, "fallback": 0})
 
 
@@ -84,10 +87,13 @@ def chunked_forward(self, hidden_states, encoder_hidden_states, temb, rotary_emb
         return self._nova_original_forward(hidden_states, encoder_hidden_states, temb, rotary_emb)
     if cfg.cancelled is not None and cfg.cancelled():
         raise BlockCancelled()
+    if cfg.on_block is not None:
+        cfg.on_block()
     if tel is not None:
         tel.check()
         tel.block_begin(self._nova_index, self._nova_count)
     attn = cfg.attention or _attn_default
+    context = getattr(attn, "context", None)        # V19.5: which attention/layer is running (precision policy)
     prec = cfg.rope_precision
     shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
         self.scale_shift_table + temb.float()).chunk(6, dim=1)
@@ -103,12 +109,20 @@ def chunked_forward(self, hidden_states, encoder_hidden_states, temb, rotary_emb
     # pass 1: K, V of the self-attention over the whole sequence
     if tel is not None:
         tel.block_part("self_attn", "begin")
+    if context is not None:
+        context("self", self._nova_index)
+    cached_norm = None
     k_full = v_full = None
     for s in spans:
         n = norm_mod(s)
         k = a1.norm_k(a1.to_k(n)).unflatten(2, (heads, -1))
         v = a1.to_v(n).unflatten(2, (heads, -1))
         k = rope(k, cos[:, s], sin[:, s], prec)
+        if cfg.reuse_kv and len(spans) == 1:
+            # One span already owns the full K/V. Avoid two full copies.
+            k_full, v_full, cached_norm = k, v, n
+            del n, k, v
+            break
         if k_full is None:
             k_full = k.new_empty((B, L) + tuple(k.shape[2:]))
             v_full = v.new_empty((B, L) + tuple(v.shape[2:]))
@@ -119,10 +133,14 @@ def chunked_forward(self, hidden_states, encoder_hidden_states, temb, rotary_emb
     # pass 2: queries, attention, output projection, gated residual (in place, chunk by chunk:
     # chunk i only reads x[:, i] before writing it, and K/V already hold every token)
     for s in spans:
-        n = norm_mod(s)
+        n = norm_mod(s) if cached_norm is None else cached_norm
+        cached_norm = None
         q = a1.norm_q(a1.to_q(n)).unflatten(2, (heads, -1))
         q = rope(q, cos[:, s], sin[:, s], prec)
-        o = attn(q, k_full, v_full).flatten(2, 3).type_as(q)
+        out = (cfg.temporal.call(attn, q, k_full, v_full, s, self._nova_index)
+               if cfg.temporal else attn(q, k_full, v_full))
+        o = out.flatten(2, 3).type_as(q)
+        del out
         o = a1.to_out[1](a1.to_out[0](o))
         x[:, s] = (x[:, s].float() + o * gate_msa).type_as(x)
         del n, q, o
@@ -132,6 +150,8 @@ def chunked_forward(self, hidden_states, encoder_hidden_states, temb, rotary_emb
         tel.block_part("cross_attn", "begin")
 
     # pass 3: cross-attention to the text tokens (K/V once per block)
+    if context is not None:
+        context("cross", self._nova_index)
     ek = a2.norm_k(a2.to_k(encoder_hidden_states)).unflatten(2, (heads, -1))
     ev = a2.to_v(encoder_hidden_states).unflatten(2, (heads, -1))
     for s in spans:

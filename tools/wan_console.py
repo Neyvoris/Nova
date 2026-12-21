@@ -207,6 +207,10 @@ def build_lines(hb: dict | None, suite: dict | None = None, extra: dict | None =
 
     L.append([("Model       ", "gray"), (hb.get("model") or extra.get("model") or "Wan 2.2 I2V A14B", "white")])
     L.append([("Profile     ", "gray"), (profile, "yellow" if hb.get("approximate") else "white")])
+    if hb.get("native_frames") and hb["native_frames"] != hb.get("output_frames"):
+        L.append([("RIFE        ", "gray"), (f"{hb['native_frames']} native -> {hb['output_frames']} output", "white")])
+    if hb.get("actual_density") is not None:
+        L.append([("Attention   ", "gray"), (f"{hb['actual_density']:.1%} of dense pairs (cumulative)", "yellow")])
     opts = hb.get("optimizations") or []
     if opts:
         txt = "; ".join(opts)
@@ -242,6 +246,9 @@ def build_lines(hb: dict | None, suite: dict | None = None, extra: dict | None =
     temp = f"{_num(hb.get('temp_c'), 0)} C" if hb.get("temp_c") is not None else "-- C"
     L.append([("GPU         ", "gray"), (f"{gpu:<8}{temp:<8}", "white"), ("VRAM ", "gray"), (_vram(hb), "white")])
     shared = hb.get("gpu_shared_gb")
+    if hb.get("shared_baseline_gb") is not None:
+        L.append([("Staging     ", "gray"), (f"baseline {_num(hb['shared_baseline_gb'])} GiB, "
+                  f"growth {_num(hb.get('shared_growth_gb'))} GiB", "dim")])
     L.append([("Shared GPU  ", "gray"), (f"{_num(shared)} GiB".ljust(16), "yellow" if (shared or 0) > 1.3 else "white"),
               ("RAM  ", "gray"), (f"{_num(_ram_used(hb), 1)} / {_num(hb.get('ram_total_gb'), 1)} GiB",
                                   "yellow" if (hb.get("ram_avail_gb") or 99) < 2 else "white")])
@@ -298,6 +305,8 @@ def _eta_text(eta, err, ch, short=False) -> str:
 
 
 def _detail_line(hb, ch) -> str:
+    if hb.get("stage") == "interpolate":
+        return hb.get("detail") or "RIFE interpolation"
     life = hb.get("lifecycle")
     if life in ("DENOISING_HIGH", "DENOISING_LOW") or (hb.get("step") and life in ("SWITCHING_EXPERTS",
                                                                                      "LOADING_LOW_EXPERT")):

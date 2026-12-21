@@ -72,7 +72,14 @@ CASES = {  # all sizes multiples of 16, frames 4k+1 (Wan requirements)
     5: (1280, 720, 49),
     6: (1280, 720, 81),
     7: (720, 320, 49),      # V19.1 primary target
+    9: (960, 960, 81),
+    10: (960, 960, 17),
+    11: (960, 960, 129),
     8: (720, 320, 17),      # V19.1 quick test
+    12: (480, 480, 33),     # V19.5 short diagnostics (about 8,100 tokens)
+    13: (640, 640, 129),    # V19.5 temporal study: native 33/65/129 at a size where 129 native frames fit
+    14: (480, 480, 129),    # V19.5 same study, small
+    15: (720, 720, 129),    # V19.5: 129 generated frames cost about the same tokens as 960x960 with 65
 }
 ENGINES = {
     "baseline": ["--engine", "baseline"],
@@ -114,7 +121,53 @@ PROFILE_LABELS = {"optimized-auto": "Auto Fast (V15)", "optimized-v18": "Auto Fa
 APPROXIMATE_ENGINES = {"optimized-sage", "optimized-fp8mm", "optimized-fbcache", "turbo-fp8", "optimized-custom-cudnn-fp8",
                        "optimized-custom-sage-fp8", "optimized-auto", "optimized-v18", "optimized-v18-control",
                        "v18-1-compat", "v19-1", "v19-1-nocache"}
-REFERENCE_ORDER = ("baseline", "optimized", "quality")
+for suffix in ("native","highres","sparse","interpolation","turbo","auto"):
+    label = "v19.2-" + suffix
+    ENGINES[label] = ["--speed-profile",label]
+    PROFILE_LABELS[label] = label
+    if suffix != "auto":
+        APPROXIMATE_ENGINES.add(label)
+for backend in ("cudnn", "sage"):
+    label = "v19.2-highres-" + backend
+    ENGINES[label] = ["--speed-profile", "v19.2-highres", "--attention", backend,
+                      "--allow-approximate", "--no-attention-fallback"]
+    PROFILE_LABELS[label] = label
+    APPROXIMATE_ENGINES.add(label)
+ENGINES["v19.3-balanced"] = ["--speed-profile","v19.3-balanced"]
+PROFILE_LABELS["v19.3-balanced"] = "Balanced Sage + Sparse + RIFE 4x"
+APPROXIMATE_ENGINES.add("v19.3-balanced")
+for name in ("v19.4-control","v19.4-restore"):
+    ENGINES[name] = ["--speed-profile",name]
+    PROFILE_LABELS[name] = name
+RIFE_FACTORS = {"v19.4-control":4,"v19.4-restore":2,"v19.2-interpolation":2,"v19.2-turbo":2,"v19.3-balanced":4}
+for name, factor, title in (("v19.5-quality", 2, "V19.5 Quality (exact dense, RIFE 2x)"),
+                            ("v19.5-balanced", 2, "V19.5 Balanced (INT8 self-attention, RIFE 2x)"),
+                            ("v19.5-fast", 4, "V19.5 Fast (REDUCED QUALITY, RIFE 4x)")):
+    ENGINES[name] = ["--speed-profile", name]
+    RIFE_FACTORS[name] = factor
+    PROFILE_LABELS[name] = title
+# One change at a time against v19.5-ref; no interpolation, so only Wan itself is compared.
+_D = ["--speed-profile", "v19.5-quality", "--interpolate", "1", "--save-native", "off"]
+_A = ["--allow-approximate", "--no-attention-fallback"]
+for name, flags in {
+    "v19.5-ref": [], "v19.5-ref-efficient": ["--attention", "efficient"], "v19.5-audit": ["--attention-audit"],
+    "v19.5-only-fp8": ["--fp8-matmul", "--allow-approximate"],
+    "v19.5-only-sage": ["--attention", "sage", *_A],
+    "v19.5-only-hybrid": ["--attention", "hybrid", *_A],
+    "v19.5-only-hybrid-s1": ["--attention", "hybrid", "--dense-steps", "1", *_A],
+    "v19.5-only-sparse": ["--temporal", "sparse", "--density", "0.5", "--dense-every", "5",
+                          "--allow-approximate"],
+    "v19.5-sage-fp8": ["--attention", "sage", "--fp8-matmul", *_A],
+    "v19.5-hybrid-fp8": ["--attention", "hybrid", "--fp8-matmul", *_A],
+    "v19.5-only-distill": ["--sigma-schedule", "distill"],
+    "v19.5-native": [], "v19.5-rife2": ["--interpolate", "2"], "v19.5-rife4": ["--interpolate", "4"],
+}.items():
+    ENGINES[name] = [*_D, *flags]
+    PROFILE_LABELS[name] = name
+RIFE_FACTORS.update({"v19.5-rife2": 2, "v19.5-rife4": 4})
+APPROXIMATE_ENGINES |= {"v19.5-balanced", "v19.5-fast", "v19.5-only-fp8", "v19.5-only-sage", "v19.5-only-hybrid",
+                        "v19.5-only-hybrid-s1", "v19.5-only-sparse", "v19.5-sage-fp8", "v19.5-hybrid-fp8"}
+REFERENCE_ORDER = ("baseline", "optimized", "quality", "v19.5-ref", "v19.5-native", "v19.5-quality")
 DEFAULT_PROMPT = ("A small chrome robot on a desk slowly turns its head, its cyan eyes blink, soft studio light, "
                   "gentle camera push-in")
 UV = ["uv", "run", "--no-project", "--python", "3.12", "--script"]
@@ -145,6 +198,8 @@ def estimate(w, h, f, steps=4):
 def latent_metrics(a, b) -> dict:
     import torch
 
+    if a.shape != b.shape:
+        return {"latent_comparison":"skipped: different native frame grids"}
     a, b = a.double().flatten(), b.double().flatten()       # FP64: FP32 sums over ~5M values drifted to 0.9999
     mse = torch.mean((a - b) ** 2).item()
     peak = max(a.abs().max().item(), 1e-8)
@@ -231,9 +286,17 @@ def quality_metrics(a_path, b_path) -> dict:
 def temporal_stats(path) -> dict:
     import numpy as np
 
-    v = read_video(path)
-    d = np.abs(np.diff(v, axis=0)).mean(axis=(1, 2, 3)) if len(v) > 1 else np.zeros(1)
-    return {"frames": len(v), "temporal_mad": round(float(d.mean()), 3), "temporal_mad_max": round(float(d.max()), 3),
+    import imageio.v3 as iio
+    prev = None
+    diffs = []
+    for frame in iio.imiter(str(path)):
+        if prev is not None:
+            diffs.append(float(np.abs(frame.astype(np.int16)-prev).mean()))
+        prev = frame
+    if prev is None:
+        raise ValueError("No decoded frames")
+    d = np.asarray(diffs or [0.])
+    return {"frames": 1+len(diffs), "duplicates": diffs.count(0.0), "temporal_mad": round(float(d.mean()), 3), "temporal_mad_max": round(float(d.max()), 3),
             "flicker_index": round(float(np.std(d) / max(d.mean(), 1e-6)), 3)}
 
 
@@ -257,6 +320,9 @@ class Suite:
         self.pred = []
         for case, engine, _ in plan:
             w, h, f = CASES[case]
+            if engine in RIFE_FACTORS:
+                from wan_highres import native_frames
+                f = native_frames(f,RIFE_FACTORS[engine])
             est = wan_autotune.estimate_time(w, h, f, 4, history or [])
             self.pred.append(est.get("seconds"))
         self.path = wan_live.live_dir() / f"suite-{os.getpid()}.json"
@@ -728,6 +794,19 @@ def main():
 
     for c in cases:
         w, h, f = CASES[c]
+        for factor in sorted({RIFE_FACTORS[e] for e in engines if e in RIFE_FACTORS}):
+            import wan_highres
+            native = wan_highres.native_frames(f,factor)
+            print(f"  RIFE profiles: {native} native -> {f} output. Dense native denoise estimate "
+                  f"{estimate(w,h,native)['est_denoise_min']} min before interpolation (dense reference only).")
+            if a.run:
+                import wan_interpolation
+                try:
+                    wan_interpolation.runtime()
+                except (ValueError,FileNotFoundError) as exc:
+                    raise SystemExit(str(exc)) from None
+        if engines and all(e in RIFE_FACTORS for e in engines):
+            continue
         est = estimate(w, h, f)
         pl = wan_vram.plan(w, h, f, budget_gb=6.0)
         print(f"  case {c}: {w}x{h}x{f} -> {est['tokens']} tokens, {est['tflop_per_step']} TFLOP/step "
