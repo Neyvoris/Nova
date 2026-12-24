@@ -3,6 +3,52 @@
 Wan 2.2 I2V A14B, LightX2V 4 steps, RTX 4060 8 GB. Everything under "Measured" comes from runs on this PC with the
 same picture, prompt and seed (one seed, one picture). Estimates are in their own section.
 
+## Second pass (2026-12-24)
+An independent check of the work below, on the same PC. No 960x960 video has been generated yet.
+
+**Confirmed.** Sparse attention changes the subject. A second picture (a robot, 480x480x33) behaves the same way: SSIM to
+the reference 0.830 with sparse, 0.980 with hybrid. In the earlier 960x960 runs the person and the lettering change by
+frame 96 with sparse and not with dense attention. VAE tile seams are not a cause (decode RMS difference to untiled 0.004
+to 0.007 on a signal of 0.55, 480x480).
+
+**Fixed 1: latents were rounded to BF16 after every step.** The diffusers Euler scheduler casts the latents to the model's
+output type, which leaves 8 significant bits. `--latent-precision fp32` keeps them exact (V19.5 presets). SSIM between the
+two is 0.921 at 480x480x33. That is less than the gap between two exact kernels (0.813), so this is a correctness fix, not
+a proven visible improvement.
+
+**Fixed 2: the same seed could give a different video.** The tiles used to encode the input picture followed free VRAM.
+2 instead of 3 tiles gave SSIM 0.796 with everything else equal. Proof: forcing the 3 tiles of 21 December reproduces that
+run's latents bit for bit. `--cond-encode fixed` makes the tiles depend on the video size only (V19.5 presets); two runs
+with VRAM limits of 7.0 and 4.4 GiB gave bit-identical latents. Limits: the final VAE decode and, at 129 generated frames,
+the chunk size still follow free VRAM. Cost: encoding a new 960x960x65 picture took 85 s (V19.4 log: about 58 s); the
+result is cached for the next run with the same picture and size.
+
+**Fixed 3: Balanced with 129 generated frames at 960x960 ran out of VRAM in every INT8 call** and fell back to the slowest
+exact kernel. INT8 needs 2.84 GiB extra there, cuDNN 1.13. Hybrid now switches to cuDNN after the first failure and logs
+it. Old and new code alternated, two runs each: 18.3 to 19.0 s per block before, 13.2 to 13.3 s after. The normal
+65-frame Balanced preset was not affected. At 129 frames Balanced is therefore no faster than Quality.
+
+**Tried, not adopted** (one picture, one seed): the checkpoint author's sampler for the low-noise stage (`--low-sampler
+sde`; SSIM 0.836 to the reference, by eye no better), and describing the hair in the prompt (the ponytail still appears).
+
+### Measured at 960x960, 129 output frames: transformer blocks only (`tools/wan_fit_probe.py`)
+| Preset | Generated | Peak GiB | Reserved GiB | s per block | One step (40 blocks) | 4 steps |
+|---|---:|---:|---:|---:|---:|---:|
+| Quality | 65 | 3.85 | 4.17 | 4.3 to 5.6 | 172 to 223 s | 11 to 15 min |
+| Balanced | 65 | 3.86 | 4.39 | 2.8 to 3.6 | 111 to 144 s | 7 to 10 min |
+| Fast | 33 | 2.97 | 3.39 | 0.9 to 1.2 | 38 to 48 s | 3 min |
+| Quality, `--interpolate 1` | 129 | 5.37 | 5.89 | 13.1 to 16.8 | 524 to 672 s | 35 to 45 min |
+
+Memory and seconds per block are measured; step and 4-step times are 40 x and 160 x the block time. Model loading, VAE and
+RIFE are not included. The ranges are two sessions on the same day; the PC was about 25 % slower in the first one and the
+reason is unknown. Other programs held under 1 GB of VRAM. Shared memory was 1.08 GiB in every setup, whatever the size.
+
+**Motion speed.** 65 generated frames stretched to 129 show about 4 s of motion over 8 s, so movement is at half speed;
+33 frames show about 2 s. Only 129 generated frames play at normal speed. The launchers say this now, and Quality offers
+it: type NATIVE instead of YES. This follows from the frame counts.
+
+Tools: `tools/wan_fit_probe.py` (Compare menu 6, a few blocks, no video), Compare menu 5 (latent precision and sampler).
+
 ## Root cause
 1. **Temporal sparse attention (V19.2 sparse/turbo, V19.3 balanced) is the cause of the transformations.** Each group of
    three latent frames sees a different set of key frames. At a group boundary the person and the lettering are replaced
@@ -78,11 +124,12 @@ Start: `Nova-Video-V19.5-Quality.cmd`, `-Balanced.cmd`, `-Fast.cmd`, `-Compare.c
 it. Each asks for YES.
 
 ## Estimates, NOT measured
-- No V19.5 run at 960x960 has been made. From kernel timings and V19.4 clean steps: Quality about 160 to 200 s per step,
-  15 to 20 min in total; Balanced faster.
-- 129 generated frames at 960x960 need about 5.0 to 5.3 GiB and do not fit while other programs hold 3 GB of VRAM.
+- No V19.5 video at 960x960 has been made. Block timings and memory are measured (second pass above); the total time and
+  the picture quality at that size are not.
+- 129 generated frames at 960x960 reserve 5.89 GiB, so they will not fit while other programs hold about 2 GB or more.
   720x720x129 has about the same token count as 960x960 with 65 frames (Compare menu 4).
 - Whether the memory guard removes the 626/1373 s steps is only shown by the 960x960 run.
 
 ## Rollback
-Copy the files of `backup-video-v19-4-pre-v19-5-2026-12-21` back, or select an older profile (`--speed-profile v19.4-control`).
+Second pass only: copy the files of `backup-video-v19-5-pre-second-pass-2026-12-24` back, or add
+`--latent-precision bf16 --cond-encode vram`. Copy the files of `backup-video-v19-4-pre-v19-5-2026-12-21` back, or select an older profile (`--speed-profile v19.4-control`).

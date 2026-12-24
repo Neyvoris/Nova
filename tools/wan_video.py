@@ -212,7 +212,22 @@ def comfy_beta_sigmas(steps: int, shift: float, alpha: float = 0.6, beta: float 
     return sigmas
 
 
-def make_turbo_scheduler(sigmas: list[float]):
+def sde_low_step(sample, velocity, sigma: float, sigma_next: float, noise=None):
+    """One 'dpmpp_2m_sde' step (eta 1, first order) for a flow model, as ComfyUI runs it in the low-noise half of the
+    checkpoint author's workflow: predict the clean video, then return to sigma_next mostly with NEW noise."""
+    den = sample - sigma * velocity
+    if sigma_next <= 0:
+        return den
+    h = math.log((1 - sigma_next) / sigma_next) - math.log((1 - sigma) / sigma)
+    out = sigma_next / sigma * math.exp(-h) * sample - (1 - sigma_next) * math.expm1(-2 * h) * den
+    return out + noise * sigma_next * math.sqrt(-math.expm1(-2 * h))
+
+
+def make_turbo_scheduler(sigmas: list[float], sde_from: int | None = None, seed: int = 0, fp32: bool = False):
+    """sde_from: first step index (0-based) that uses sde_low_step instead of Euler; None = Euler everywhere.
+    fp32: keep the latents in FP32 between the steps like the official Wan code. Diffusers' Euler scheduler casts
+    them to the dtype of the model output, so every run before 2026-12-24 rounded the video latents to BF16
+    (8 significant bits) after each step, including the last one before the VAE."""
     from diffusers import FlowMatchEulerDiscreteScheduler
 
     class FixedSigmaEuler(FlowMatchEulerDiscreteScheduler):
@@ -220,6 +235,23 @@ def make_turbo_scheduler(sigmas: list[float]):
 
         def set_timesteps(self, num_inference_steps=None, device=None, **kwargs):
             return super().set_timesteps(sigmas=list(self.fixed_sigmas), device=device)
+
+        def step(self, model_output, timestep, sample, *a, return_dict=True, **k):
+            if self.step_index is None:
+                self._init_step_index(timestep)
+            i = self.step_index
+            if fp32:
+                model_output = model_output.float()
+            if sde_from is None or i < sde_from:
+                return super().step(model_output, timestep, sample, *a, return_dict=return_dict, **k)
+            import torch
+
+            gen = torch.Generator("cpu").manual_seed(seed + 1000 + i)
+            noise = torch.randn(sample.shape, generator=gen, dtype=torch.float32).to(sample.device)
+            out = sde_low_step(sample.float(), model_output.float(), float(self.sigmas[i]),
+                               float(self.sigmas[i + 1]), noise).to(sample.dtype)
+            self._step_index += 1
+            return (out,)
 
     sched = FixedSigmaEuler(num_train_timesteps=1000, shift=1.0)
     sched.fixed_sigmas = sigmas
@@ -908,9 +940,14 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
     if cuda and optimized and args.chunk == "auto-safe":
         # V19.5: the largest chunk that leaves 0.6 GiB of the budget unused (allocator fragmentation is what
         # pushed the 65-frame run into shared memory); the maths is identical for every chunk
-        safe = wan_vram.plan(width, height, frames, max(budget - 0.6, 1.0), chunk="auto",
-                             inplace=not args.step_cache, stream_slots=slots, resident_blocks=0,
-                             candidates=(10800, 8192, 6144, 4096, 3072, 2048, 1024))
+        for room in ((min(budget - 0.6, 4.5),) if args.cond_encode == "fixed" else ()) + (budget - 0.6,):
+            # Second pass: first try a room that does not depend on the other programs, because another chunk size
+            # rounds differently and gives the same seed a slightly different video.
+            safe = wan_vram.plan(width, height, frames, max(room, 1.0), chunk="auto",
+                                 inplace=not args.step_cache, stream_slots=slots, resident_blocks=0,
+                                 candidates=(10800, 8192, 6144, 4096, 3072, 2048, 1024))
+            if safe.fits:
+                break
         args.chunk = str(safe.chunk) if safe.fits and safe.chunk else "auto"
     if cuda:
         chunk = None if not optimized else ("auto" if args.chunk in ("auto", "auto-max") else
@@ -1066,9 +1103,10 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
             sigmas = wan_quality.distill_sigmas(args.steps, args.shift)
         else:
             sigmas = comfy_beta_sigmas(args.steps, args.shift)
-        scheduler = make_turbo_scheduler(sigmas)
         steps = len(sigmas)
         switch = min(max(args.switch_step, 1), steps)
+        scheduler = make_turbo_scheduler(sigmas, switch if args.low_sampler == "sde" else None, args.seed,
+                                         fp32=args.latent_precision == "fp32")
         boundary_step = switch
         ts = [s * 1000 for s in sigmas]
         boundary = (ts[switch - 1] + ts[switch]) / 2000 if switch < steps else 0.0
@@ -1114,6 +1152,8 @@ def _generate(args, paths, hooks, tel, stage, cancelled, optimized, out):
         return b
 
     def select_vae(kind, b):
+        if kind == "encode" and args.cond_encode == "fixed":
+            return wan_vae.conditioning_plan(width, height, args.vae_dtype)
         if args.speed_profile.startswith(("v19.2","v19.3","v19.4","v19.5")) and args.vae_tiling == "measured":
             return wan_vae.history_plan(width,height,frames,b,args.vae_dtype,kind,history,gpu.get("gpu"))
         return wan_vae.tile_plan(width,height,args.vae_tiling,b,args.vae_dtype,kind=kind)
@@ -1754,6 +1794,14 @@ def parse(argv=None):
     y.add_argument("--image-fit", choices=("legacy", "crop", "aspect", "pad"), default="legacy",
                    help="aspect: keep the whole picture, video size follows its proportions inside the same pixel "
                         "budget (as official Wan I2V); pad: borders; crop: centre crop; legacy: crop without EXIF")
+    y.add_argument("--low-sampler", choices=("euler", "sde"), default="euler",
+                   help="low-noise steps: euler | sde (dpmpp_2m_sde, as in the checkpoint author's ComfyUI workflow)")
+    y.add_argument("--cond-encode", choices=("vram", "fixed"), default="vram",
+                   help="tiles for encoding the input picture: vram = depends on free VRAM (before the V19.5 second "
+                        "pass); fixed = only on the video size, so the same seed gives the same video")
+    y.add_argument("--latent-precision", choices=("bf16", "fp32"), default="bf16",
+                   help="precision of the video latents between steps: fp32 = as the official Wan code; bf16 = "
+                        "behaviour of all profiles before the V19.5 second pass")
     y.add_argument("--sigma-schedule", choices=("beta", "distill"), default="beta",
                    help="LightX2V steps: beta = checkpoint author's workflow; distill = LightX2V training timesteps")
     y.add_argument("--dense-layers", default="", help="INT8 attention modes: 0-based blocks kept exact, e.g. 0,1,38-39")

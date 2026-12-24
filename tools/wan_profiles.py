@@ -86,7 +86,8 @@ for name, factor in (("v19.4-control",4),("v19.4-restore",2)):
 # Round V19.5: three independent quality-recovery presets. Temporal sparse attention is off in all of them (it
 # replaced the person between two latent frames in the 2026-12-20 comparison). V19.1-V19.4 stay as they were.
 _V195 = dict(PROFILES["v19.1-exact"], attention="cudnn", attention_fallback=True, temporal="dense", chunk="auto-safe",
-             cross_attention="auto", dense_layers="", dense_steps="", sigma_schedule="beta", image_fit="aspect",
+             cross_attention="auto", dense_layers="", dense_steps="", sigma_schedule="beta", low_sampler="euler",
+             latent_precision="fp32", cond_encode="fixed", image_fit="aspect",
              denoise_guard="on", video_crf=17, save_native="on", interpolate=2, allow_approximate=False)
 PROFILES["v19.5-quality"] = dict(_V195)
 PROFILES["v19.5-balanced"] = dict(_V195, attention="hybrid", allow_approximate=True)

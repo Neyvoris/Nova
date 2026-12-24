@@ -157,8 +157,11 @@ def test_attention_modes():
             report(f"attention {mode} -> {a.resolved}", e < 2e-2, f"rel err {e:.2e}")
         except wan_attention.AttentionUnavailable as error:
             report(f"attention {mode} refused cleanly", mode == "flash", str(error))
+    a = wan_attention.Attention("sage", allow_approximate=False, log=lambda *_: None)
+    a.setup()
+    report("sage without permission falls back to exact attention", a.resolved == "efficient", str(a.resolved))
     try:
-        wan_attention.Attention("sage", allow_approximate=False, log=lambda *_: None).setup()
+        wan_attention.Attention("sage", allow_approximate=False, log=lambda *_: None, fallback=False).setup()
         report("sage requires --allow-approximate", False)
     except wan_attention.AttentionUnavailable:
         report("sage requires --allow-approximate", True)

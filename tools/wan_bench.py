@@ -160,6 +160,8 @@ for name, flags in {
     "v19.5-sage-fp8": ["--attention", "sage", "--fp8-matmul", *_A],
     "v19.5-hybrid-fp8": ["--attention", "hybrid", "--fp8-matmul", *_A],
     "v19.5-only-distill": ["--sigma-schedule", "distill"],
+    "v19.5-only-bf16-latents": ["--latent-precision", "bf16"],
+    "v19.5-only-sde": ["--low-sampler", "sde"],
     "v19.5-native": [], "v19.5-rife2": ["--interpolate", "2"], "v19.5-rife4": ["--interpolate", "4"],
 }.items():
     ENGINES[name] = [*_D, *flags]

@@ -241,6 +241,26 @@ def measured_plan(width: int, height: int, budget_gb: float | None, dtype: str =
     return p
 
 
+COND_OVERLAP = 128
+COND_TILE_PX = 384 * 384          # about 3.4 GiB reserved: fits even while other programs hold half of an 8 GB card
+
+
+def conditioning_plan(width: int, height: int, dtype: str = "fp32") -> TilePlan:
+    """V19.5 second pass: tiles for encoding the input picture that depend ONLY on the video size.
+
+    The VRAM-based plans gave the experts a slightly different picture whenever another program used more or less
+    VRAM (2 or 3 tiles at 480x480), and four steps amplify that into a visibly different video for the same seed."""
+    h, w, best = int(height), int(width), None
+    for nh, nw, th, tw, sh, sw in candidates(h, w, COND_OVERLAP):
+        if min(th, h) * min(tw, w) > COND_TILE_PX:
+            continue
+        p = _plan("fixed", h, w, th, tw, sh, sw, COND_OVERLAP, dtype, tiling=nh > 1 or nw > 1)
+        if best is None or (p.area_factor, p.tiles) < (best.area_factor, best.tiles):
+            best = p
+    best.notes = "fixed: depends only on the video size, not on free VRAM"
+    return best
+
+
 def history_plan(width, height, frames, budget, dtype, kind, history, gpu):
     """Only reuse matching 64-overlap layouts that still fit current physical memory."""
     from statistics import median

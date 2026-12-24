@@ -105,6 +105,84 @@ class Schedule(unittest.TestCase):
             self.assertAlmostEqual(a, b, places=4)
 
 
+class Sampler(unittest.TestCase):
+    """A model that always knows the clean video must be led to it by both samplers."""
+
+    def run_ideal(self, **kw):
+        sigmas = wan_video.comfy_beta_sigmas(4, 5.0)
+        s = wan_video.make_turbo_scheduler(sigmas, **kw)
+        s.set_timesteps(device="cpu")
+        g = torch.Generator().manual_seed(0)
+        clean, x = (torch.randn(1, 16, 3, 16, 16, generator=g) for _ in range(2))
+        levels = []
+        for t, sigma in zip(s.timesteps, sigmas):
+            v = ((x.float() - clean) / sigma).bfloat16()
+            x = s.step(v, t, x, return_dict=False)[0]
+            nxt = float(s.sigmas[s.step_index])
+            levels.append((float((x.float() - (1 - nxt) * clean).std()), nxt))
+        return x, clean, levels
+
+    def test_fp32_latents_keep_more_than_8_bits(self):
+        old, clean, _ = self.run_ideal()
+        new, _, _ = self.run_ideal(fp32=True)
+        self.assertEqual((old.dtype, new.dtype), (torch.bfloat16, torch.float32))
+        self.assertLess(float((new - clean).abs().mean()), 0.7 * float((old.float() - clean).abs().mean()))
+
+    def test_sde_noise_level_and_end(self):
+        x, clean, levels = self.run_ideal(sde_from=2, fp32=True)
+        for got, want in levels[:-1]:
+            self.assertAlmostEqual(got, want, delta=0.03)
+        self.assertLess(float((x - clean).abs().max()), 0.05)
+
+    def test_presets(self):
+        for name in ("quality", "balanced", "fast"):
+            a = wan_video.parse([*BASE, "--speed-profile", "v19.5-" + name])
+            self.assertEqual((a.latent_precision, a.low_sampler), ("fp32", "euler"))
+        for name in ("quality", "v19.1", "v19.3-balanced", "v19.4-restore"):
+            a = wan_video.parse([*BASE, "--speed-profile", name])
+            self.assertEqual((a.latent_precision, a.low_sampler), ("bf16", "euler"), name)
+
+
+class SameSeedSameVideo(unittest.TestCase):
+    def test_picture_tiles_depend_only_on_the_size(self):
+        import wan_vae
+
+        for w, h in ((480, 480), (960, 960), (720, 720), (1280, 720), (544, 960), (320, 176)):
+            p = wan_vae.conditioning_plan(w, h)
+            self.assertLessEqual(min(p.tile_h, h) * min(p.tile_w, w), wan_vae.COND_TILE_PX)
+            self.assertLess(wan_vae.tile_reserved_gb(wan_vae.COND_TILE_PX, kind="encode"), 3.6)
+            for size, tile, stride in ((h, p.tile_h, p.stride_h), (w, p.tile_w, p.stride_w)):
+                spans = wan_vae.grid(size, tile, stride)
+                self.assertEqual(spans[-1][1], size)
+                for (_, end), (start, _) in zip(spans, spans[1:]):
+                    self.assertGreaterEqual(end - start, wan_vae.COND_OVERLAP)
+
+    def test_only_v19_5_uses_it(self):
+        for name, want in (("v19.5-quality", "fixed"), ("v19.5-fast", "fixed"), ("v19.4-restore", "vram"),
+                           ("quality", "vram")):
+            self.assertEqual(wan_video.parse([*BASE, "--speed-profile", name]).cond_encode, want)
+
+
+class HybridOutOfMemory(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+    def test_int8_oom_uses_the_exact_kernel_and_is_not_retried(self):
+        from unittest import mock
+        import comfy_kitchen
+        import wan_attention
+
+        att = wan_attention.Attention("hybrid", allow_approximate=True, log=lambda *_: None)
+        att.setup()
+        exact = wan_attention.Attention("cudnn" if att.caps.get("cudnn") else "efficient", log=lambda *_: None)
+        exact.setup()
+        q = torch.randn(1, 256, 4, 128, device="cuda", dtype=torch.bfloat16)
+        with mock.patch.object(comfy_kitchen, "int8_attention", side_effect=torch.OutOfMemoryError("test")) as int8:
+            for _ in range(3):
+                att.context("self", 0)
+                self.assertTrue(torch.equal(att(q, q, q), exact(q, q, q)))
+            self.assertEqual(int8.call_count, 1)
+        self.assertEqual((att.stats["int8_calls"], att.stats["dense_calls"], att.stats["fallback_calls"]), (0, 3, 1))
+
+
 class Guard(unittest.TestCase):
     def make(self, chunk=8192, budget=5.0):
         cfg = types.SimpleNamespace(chunk=chunk)

@@ -116,6 +116,7 @@ class Attention:
         self.dense_steps = frozenset(dense_steps)
         self.cross_dense = (mode == "hybrid") if cross_dense is None else cross_dense
         self.kind, self.layer, self.step = None, None, None
+        self.int8_too_big = None                  # hybrid: smallest token count whose INT8 call ran out of VRAM
         self.audit = {} if audit else None        # diagnostics: exact result is used, INT8 only measured
         self.stats = {"int8_calls": 0, "dense_calls": 0, "calls": 0, "fallback_calls": 0, "reasons": {}, "setup_fallback": None}
 
@@ -207,6 +208,7 @@ class Attention:
 
     def __call__(self, q, k, v):
         """q [B,Lq,H,D], k/v [B,Lk,H,D] -> [B,Lq,H,D]."""
+        import torch
         import torch.nn.functional as F
         from torch.nn.attention import sdpa_kernel
 
@@ -222,6 +224,9 @@ class Attention:
                 pass
         self.stats["calls"] += 1
         int8 = self.use_int8()
+        if int8 and self.int8_too_big and kt.shape[2] >= self.int8_too_big:
+            int8 = False                          # it did not fit before: go straight to the exact kernel
+            self._note("hybrid:int8-too-big")
         self.stats["int8_calls" if int8 else "dense_calls"] += 1
         if int8:
             import comfy_kitchen as ck
@@ -231,7 +236,18 @@ class Attention:
             except (RuntimeError, ValueError, NotImplementedError) as error:
                 if not self.fallback:
                     raise
-                return self._fallback_call(qt, kt, vt, f"sage:{type(error).__name__}")
+                reason = f"sage:{type(error).__name__}"
+                if self.mode != "hybrid" or not isinstance(error, torch.OutOfMemoryError):
+                    return self._fallback_call(qt, kt, vt, reason)
+            # Hybrid already has a fast exact kernel (cuDNN), so use that one, and do not run out of VRAM again in
+            # every block. INT8 needs about 2.5 times the extra VRAM of cuDNN.
+            self.int8_too_big = kt.shape[2]          # the queries may be one chunk; the keys are all tokens
+            self.stats["int8_calls"] -= 1
+            self.stats["dense_calls"] += 1
+            self.stats["fallback_calls"] += 1
+            self._note(reason)
+            self.log(f"INT8 attention does not fit in VRAM at {kt.shape[2]} tokens; exact attention is used instead "
+                     "(slower, quality not reduced)")
         if self.mode == "reference":
             size = qt.shape[0] * qt.shape[1] * qt.shape[2] * kt.shape[2] * 4
             if size > REFERENCE_LIMIT_BYTES:
