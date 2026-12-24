@@ -4,7 +4,7 @@ Wan 2.2 I2V A14B, LightX2V 4 steps, RTX 4060 8 GB. Everything under "Measured" c
 same picture, prompt and seed (one seed, one picture). Estimates are in their own section.
 
 ## Second pass (2026-12-24)
-An independent check of the work below, on the same PC. No 960x960 video has been generated yet.
+An independent check of the work below, on the same PC, and the first full 960x960 video (Balanced, 655 s).
 
 **Confirmed.** Sparse attention changes the subject. A second picture (a robot, 480x480x33) behaves the same way: SSIM to
 the reference 0.830 with sparse, 0.980 with hybrid. In the earlier 960x960 runs the person and the lettering change by
@@ -42,6 +42,27 @@ sde`; SSIM 0.836 to the reference, by eye no better), and describing the hair in
 Memory and seconds per block are measured; step and 4-step times are 40 x and 160 x the block time. Model loading, VAE and
 RIFE are not included. The ranges are two sessions on the same day; the PC was about 25 % slower in the first one and the
 reason is unknown. Other programs held under 1 GB of VRAM. Shared memory was 1.08 GiB in every setup, whatever the size.
+
+### First full 960x960 video: Balanced (measured 2026-12-24 18:08)
+960x960, 129 frames at 16 fps, 65 generated + RIFE 2x, default test picture and prompt, one run.
+
+| Part | Time |
+|---|---:|
+| Total | **655.3 s** (10 min 55 s) |
+| 4 steps | 111.3 / 112.0 / 111.1 / 112.0 s |
+| Encoding the picture (15 fixed tiles; cached for the next run) | 84.4 s |
+| VAE decode (8 tiles) | 95.0 s |
+| RIFE and MP4 | 15.8 s |
+
+Reserved VRAM peaked at 4.52 GiB during the steps and 6.02 GiB in the whole run. No out-of-memory retry, no attention
+fallback, no lowered setting. The guard handed expert file pages back once; the PC started with 16.0 GB of free RAM and
+RAM use was 28.7 of 31.8 GB in step 4. The step time matches the block probe (110.7 s). For comparison, the V19.4 restore
+run (exact attention, same size and frame count) took 2733 s with steps of 234, 626, 229 and 1373 s. Attention and memory
+handling both changed since then, so the difference is not the effect of one fix.
+
+By eye: the same person, glasses, shirt and lettering in the whole video, no swap at the old break point (frame 80 to 84),
+hands mostly clean. The hair becomes a bun from frame 102, when the head turns. The camera moves in and back. One picture,
+one seed. Quality, Fast and NATIVE have not been run at this size.
 
 **Motion speed.** 65 generated frames stretched to 129 show about 4 s of motion over 8 s, so movement is at half speed;
 33 frames show about 2 s. Only 129 generated frames play at normal speed. The launchers say this now, and Quality offers
@@ -124,8 +145,8 @@ Start: `Nova-Video-V19.5-Quality.cmd`, `-Balanced.cmd`, `-Fast.cmd`, `-Compare.c
 it. Each asks for YES.
 
 ## Estimates, NOT measured
-- No V19.5 video at 960x960 has been made. Block timings and memory are measured (second pass above); the total time and
-  the picture quality at that size are not.
+- Only Balanced has been run as a full 960x960 video. For Quality, Fast and NATIVE, block timings and memory are measured
+  (second pass above); their total time and picture quality at that size are not.
 - 129 generated frames at 960x960 reserve 5.89 GiB, so they will not fit while other programs hold about 2 GB or more.
   720x720x129 has about the same token count as 960x960 with 65 frames (Compare menu 4).
 - Whether the memory guard removes the 626/1373 s steps is only shown by the 960x960 run.
